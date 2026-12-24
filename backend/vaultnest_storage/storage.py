@@ -1,0 +1,495 @@
+"""Core VaultNest opaque blob storage operations (no CLI, no decryption).
+
+Designed to be imported directly by a future FastAPI layer or called from cli.py.
+Requires Python 3.10+.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .atomic import (
+    BUFFER_SIZE,
+    StorageError,
+    cleanup_temp_file,
+    copy_and_hash_stream,
+    create_temp_file,
+    fsync_dir,
+    open_regular_file_readonly,
+    publish_new_file_no_overwrite,
+    read_exact_into,
+    read_regular_file_bounded,
+    unlink_if_exists,
+    write_all,
+    write_new_bytes_atomic,
+)
+from .validation import (
+    CONTAINER_HEADER_BYTES,
+    MAX_META_BYTES,
+    MAX_SERVER_RECORD_BYTES,
+    ServerRecord,
+    validate_client_metadata,
+    validate_container_header,
+    validate_file_id,
+    validate_server_record,
+)
+
+DEFAULT_STORAGE_DIR = Path("storage")
+RECORD_SUFFIX = ".server.json"
+META_SUFFIX = ".meta.json"
+ENC_SUFFIX = ".enc"
+
+
+@dataclass(frozen=True)
+class StoragePaths:
+    """Filesystem locations inside a VaultNest storage root."""
+
+    root_dir: Path
+    files_dir: Path
+    records_dir: Path
+
+
+@dataclass(frozen=True)
+class GetResult:
+    """Metadata returned after verified retrieval of .enc and .meta.json files."""
+
+    file_id: str
+    enc_path: Path
+    meta_path: Path
+    stored_size: int
+    sha256: str
+    meta_size: int
+    meta_sha256: str
+
+
+@dataclass(frozen=True)
+class DeleteResult:
+    """Summary of what delete_file removed for a given file ID."""
+
+    file_id: str
+    removed_record: bool
+    removed_meta: bool
+    removed_enc: bool
+
+    @property
+    def was_incomplete(self) -> bool:
+        """True when leftover files were removed without an accompanying server record."""
+        return (not self.removed_record) and (self.removed_meta or self.removed_enc)
+
+
+def get_storage_paths(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> StoragePaths:
+    """Resolve storage subdirectories under storage_dir."""
+    root = Path(storage_dir)
+    return StoragePaths(
+        root_dir=root,
+        files_dir=root / "files",
+        records_dir=root / "records",
+    )
+
+
+def ensure_storage_dirs(paths: StoragePaths) -> None:
+    """Create storage root, files/, and records/ with owner-only permissions (0700)."""
+    paths.root_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    paths.files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    paths.records_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+def _enc_path(paths: StoragePaths, file_id: str) -> Path:
+    return paths.files_dir / f"{validate_file_id(file_id)}{ENC_SUFFIX}"
+
+
+def _meta_path(paths: StoragePaths, file_id: str) -> Path:
+    return paths.files_dir / f"{validate_file_id(file_id)}{META_SUFFIX}"
+
+
+def _record_path(paths: StoragePaths, file_id: str) -> Path:
+    return paths.records_dir / f"{validate_file_id(file_id)}{RECORD_SUFFIX}"
+
+
+def _utc_now_iso() -> str:
+    """Return a UTC ISO-8601 timestamp using Python 3.10-compatible APIs."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _raise_existing_entry_error(paths: StoragePaths, file_id: str) -> None:
+    """Distinguish between a committed duplicate and leftover incomplete files."""
+    if _record_path(paths, file_id).exists():
+        raise StorageError(
+            "DUPLICATE_FILE",
+            f"File ID {file_id} is already stored; refusing to overwrite.",
+        )
+    if _enc_path(paths, file_id).exists() or _meta_path(paths, file_id).exists():
+        raise StorageError(
+            "INCOMPLETE_ENTRY",
+            f"Incomplete entry for file ID {file_id}: leftover files exist without a "
+            f"server record. Run delete {file_id} to clean up before re-adding.",
+        )
+
+
+def _rollback_published(paths: list[Path]) -> None:
+    """Best-effort rollback of files published during the current failed call.
+
+    Files are unlinked in reverse publish order and each affected parent
+    directory is fsynced once.
+    """
+    synced_dirs: set[Path] = set()
+    for file_path in reversed(paths):
+        try:
+            removed = unlink_if_exists(file_path, sync_dir=False)
+            if removed:
+                synced_dirs.add(file_path.parent)
+        except OSError:
+            pass
+    for directory in synced_dirs:
+        try:
+            fsync_dir(directory)
+        except OSError:
+            pass
+
+
+def add_file(
+    enc_source: str | Path,
+    meta_source: str | Path,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> ServerRecord:
+    """Store an encrypted .enc blob and verbatim .meta.json under the client's fileId.
+
+    Commit order is .enc -> .meta.json -> .server.json so an interrupted or
+    failed add never appears in list_files(). On failure, temporary files and
+    any files already published by this call are rolled back.
+    """
+    paths = get_storage_paths(storage_dir)
+    enc_src = Path(enc_source)
+    meta_src = Path(meta_source)
+
+    # Read client metadata with a strict 64 KiB cap before parsing JSON.
+    meta_bytes = read_regular_file_bounded(meta_src, MAX_META_BYTES, "metadata file")
+    file_id = validate_client_metadata(meta_bytes)
+    meta_size = len(meta_bytes)
+    meta_sha256 = hashlib.sha256(meta_bytes).hexdigest()
+
+    # Fast-fail UX check before touching disk; race safety is enforced by os.link().
+    _raise_existing_entry_error(paths, file_id)
+
+    ensure_storage_dirs(paths)
+
+    dest_enc = _enc_path(paths, file_id)
+    dest_meta = _meta_path(paths, file_id)
+    dest_record = _record_path(paths, file_id)
+
+    buf = bytearray(BUFFER_SIZE)
+    view = memoryview(buf)
+    enc_hasher = hashlib.sha256()
+
+    tmp_enc_path: Path | None = None
+    tmp_enc_handle = None
+    published: list[Path] = []
+
+    try:
+        with open_regular_file_readonly(enc_src, "encrypted file") as src_handle:
+            # Read and validate the 25-byte container header using the reused buffer
+            # so the first bytes are never read twice.
+            header_len = read_exact_into(src_handle, view[:CONTAINER_HEADER_BYTES])
+            validate_container_header(view[:header_len], file_id)
+
+            tmp_enc_path, tmp_enc_handle = create_temp_file(paths.files_dir)
+
+            header_view = view[:header_len]
+            enc_hasher.update(header_view)
+            write_all(tmp_enc_handle, header_view)
+
+            remaining_bytes = copy_and_hash_stream(
+                src_handle, tmp_enc_handle, buf, view, enc_hasher
+            )
+            stored_size = header_len + remaining_bytes
+            enc_sha256 = enc_hasher.hexdigest()
+
+            tmp_enc_handle.flush()
+            os.fsync(tmp_enc_handle.fileno())
+            tmp_enc_handle.close()
+            tmp_enc_handle = None
+
+        try:
+            publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
+        except StorageError as exc:
+            if exc.code == "FILE_EXISTS":
+                _raise_existing_entry_error(paths, file_id)
+            raise
+        tmp_enc_path = None
+        published.append(dest_enc)
+
+        # Write the client's exact .meta.json bytes (never re-serialized) so
+        # formatting, key order, and opaque fields remain bit-for-bit intact.
+        try:
+            write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=True)
+        except StorageError as exc:
+            if exc.code == "FILE_EXISTS":
+                _raise_existing_entry_error(paths, file_id)
+            raise
+        published.append(dest_meta)
+
+        record = ServerRecord(
+            file_id=file_id,
+            stored_size=stored_size,
+            sha256=enc_sha256,
+            meta_size=meta_size,
+            meta_sha256=meta_sha256,
+            uploaded_at=_utc_now_iso(),
+        )
+        record_bytes = (json.dumps(record.to_dict(), indent=2) + "\n").encode("utf-8")
+
+        # Publish the server record LAST so list_files() only sees fully stored files.
+        try:
+            write_new_bytes_atomic(dest_record, record_bytes, sync_dir=True)
+        except StorageError as exc:
+            if exc.code == "FILE_EXISTS":
+                _raise_existing_entry_error(paths, file_id)
+            raise
+        published.append(dest_record)
+
+        return record
+    except Exception:
+        if tmp_enc_path is not None:
+            cleanup_temp_file(tmp_enc_path, tmp_enc_handle)
+        if published:
+            _rollback_published(published)
+        raise
+
+
+def list_files(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> list[ServerRecord]:
+    """Return all committed server records sorted by upload time then file ID.
+
+    Only records/*.server.json are scanned, so interrupted adds, leftover files
+    without a server record, and stale .tmp files never appear in the listing.
+    """
+    paths = get_storage_paths(storage_dir)
+    if not paths.records_dir.exists():
+        return []
+
+    records: list[ServerRecord] = []
+    with os.scandir(paths.records_dir) as entries:
+        for entry in entries:
+            if not entry.name.endswith(RECORD_SUFFIX):
+                continue
+            file_id = validate_file_id(entry.name[: -len(RECORD_SUFFIX)])
+            raw_bytes = read_regular_file_bounded(
+                Path(entry.path), MAX_SERVER_RECORD_BYTES, f"server record {entry.name}"
+            )
+            records.append(validate_server_record(raw_bytes, file_id))
+
+    records.sort(key=lambda rec: (rec.uploaded_at, rec.file_id))
+    return records
+
+
+def get_file(
+    file_id: str,
+    out_dir: str | Path,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> GetResult:
+    """Retrieve and verify <fileId>.enc and <fileId>.meta.json into out_dir.
+
+    Verifies exact byte size and SHA-256 of both .meta.json and .enc before
+    publishing either file. Never overwrites existing output files and leaves
+    no partial output on any error.
+    """
+    valid_id = validate_file_id(file_id)
+    paths = get_storage_paths(storage_dir)
+
+    record_file = _record_path(paths, valid_id)
+    stored_meta = _meta_path(paths, valid_id)
+    stored_enc = _enc_path(paths, valid_id)
+
+    try:
+        record_bytes = read_regular_file_bounded(
+            record_file, MAX_SERVER_RECORD_BYTES, f"server record for {valid_id}"
+        )
+    except StorageError as exc:
+        if exc.code == "FILE_NOT_FOUND":
+            if stored_enc.exists() or stored_meta.exists():
+                raise StorageError(
+                    "INCOMPLETE_ENTRY",
+                    f"Incomplete entry for file ID {valid_id}: leftover files exist "
+                    f"without a server record. Run delete {valid_id} to clean up.",
+                ) from None
+            raise StorageError(
+                "FILE_NOT_FOUND",
+                f"No stored file found for file ID {valid_id}.",
+            ) from None
+        raise
+
+    record = validate_server_record(record_bytes, valid_id)
+
+    target_dir = Path(out_dir)
+    if target_dir.exists() and not target_dir.is_dir():
+        raise StorageError(
+            "INVALID_OUTPUT_DIR",
+            f"Output path is not a directory: {target_dir}",
+        )
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    dest_enc = target_dir / f"{valid_id}{ENC_SUFFIX}"
+    dest_meta = target_dir / f"{valid_id}{META_SUFFIX}"
+
+    # Fast-fail check; atomic race safety is enforced by os.link() below.
+    if dest_enc.exists():
+        raise StorageError(
+            "FILE_EXISTS",
+            f"Refusing to overwrite existing output file: {dest_enc}",
+        )
+    if dest_meta.exists():
+        raise StorageError(
+            "FILE_EXISTS",
+            f"Refusing to overwrite existing output file: {dest_meta}",
+        )
+
+    # Read and verify stored metadata (capped at 64 KiB). Losing or corrupting
+    # the wrapped file key makes the file permanently unrecoverable.
+    try:
+        meta_bytes = read_regular_file_bounded(
+            stored_meta, MAX_META_BYTES, f"stored metadata for {valid_id}"
+        )
+    except StorageError as exc:
+        if exc.code == "FILE_NOT_FOUND":
+            raise StorageError(
+                "CORRUPTED_METADATA",
+                f"Stored metadata is missing for committed file ID {valid_id}.",
+            ) from None
+        raise
+
+    actual_meta_sha256 = hashlib.sha256(meta_bytes).hexdigest()
+    if len(meta_bytes) != record.meta_size or not hmac.compare_digest(
+        actual_meta_sha256, record.meta_sha256
+    ):
+        raise StorageError(
+            "CORRUPTED_METADATA",
+            f"Integrity check failed for metadata of file ID {valid_id} "
+            f"(expected size {record.meta_size} / sha256 {record.meta_sha256}, "
+            f"got size {len(meta_bytes)} / sha256 {actual_meta_sha256}).",
+        )
+    validate_client_metadata(meta_bytes, expected_file_id=valid_id)
+
+    buf = bytearray(BUFFER_SIZE)
+    view = memoryview(buf)
+    enc_hasher = hashlib.sha256()
+
+    tmp_enc_path: Path | None = None
+    tmp_enc_handle = None
+    tmp_meta_path: Path | None = None
+    tmp_meta_handle = None
+    published: list[Path] = []
+
+    try:
+        try:
+            src_handle = open_regular_file_readonly(
+                stored_enc, f"stored encrypted file for {valid_id}"
+            )
+        except StorageError as exc:
+            if exc.code == "FILE_NOT_FOUND":
+                raise StorageError(
+                    "CORRUPTED_FILE",
+                    f"Stored encrypted file is missing for committed file ID {valid_id}.",
+                ) from None
+            raise
+
+        with src_handle:
+            tmp_enc_path, tmp_enc_handle = create_temp_file(target_dir)
+            copied_size = copy_and_hash_stream(
+                src_handle, tmp_enc_handle, buf, view, enc_hasher
+            )
+            actual_enc_sha256 = enc_hasher.hexdigest()
+
+            if copied_size != record.stored_size or not hmac.compare_digest(
+                actual_enc_sha256, record.sha256
+            ):
+                raise StorageError(
+                    "CORRUPTED_FILE",
+                    f"Integrity check failed for encrypted file ID {valid_id} "
+                    f"(expected size {record.stored_size} / sha256 {record.sha256}, "
+                    f"got size {copied_size} / sha256 {actual_enc_sha256}).",
+                )
+
+            tmp_enc_handle.flush()
+            os.fsync(tmp_enc_handle.fileno())
+            tmp_enc_handle.close()
+            tmp_enc_handle = None
+
+        # Stage metadata temp file before publishing either output so a write
+        # error while staging metadata never leaves a stray .enc output.
+        tmp_meta_path, tmp_meta_handle = create_temp_file(target_dir)
+        write_all(tmp_meta_handle, meta_bytes)
+        tmp_meta_handle.flush()
+        os.fsync(tmp_meta_handle.fileno())
+        tmp_meta_handle.close()
+        tmp_meta_handle = None
+
+        publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=False)
+        tmp_enc_path = None
+        published.append(dest_enc)
+
+        publish_new_file_no_overwrite(tmp_meta_path, dest_meta, sync_dir=False)
+        tmp_meta_path = None
+        published.append(dest_meta)
+
+        # Single fsync covers both newly published output files in target_dir.
+        fsync_dir(target_dir)
+
+        return GetResult(
+            file_id=valid_id,
+            enc_path=dest_enc,
+            meta_path=dest_meta,
+            stored_size=copied_size,
+            sha256=actual_enc_sha256,
+            meta_size=len(meta_bytes),
+            meta_sha256=actual_meta_sha256,
+        )
+    except Exception:
+        if tmp_enc_path is not None:
+            cleanup_temp_file(tmp_enc_path, tmp_enc_handle)
+        if tmp_meta_path is not None:
+            cleanup_temp_file(tmp_meta_path, tmp_meta_handle)
+        if published:
+            _rollback_published(published)
+        raise
+
+
+def delete_file(
+    file_id: str,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> DeleteResult:
+    """Remove stored files for file_id, including leftover incomplete entries.
+
+    Deletes in reverse commit order (.server.json -> .meta.json -> .enc) so a
+    file disappears from list_files() immediately even if interrupted midway,
+    and fsyncs each affected parent directory.
+    """
+    valid_id = validate_file_id(file_id)
+    paths = get_storage_paths(storage_dir)
+
+    record_file = _record_path(paths, valid_id)
+    meta_file = _meta_path(paths, valid_id)
+    enc_file = _enc_path(paths, valid_id)
+
+    removed_record = unlink_if_exists(record_file, sync_dir=True)
+    removed_meta = unlink_if_exists(meta_file, sync_dir=False)
+    removed_enc = unlink_if_exists(enc_file, sync_dir=False)
+    if removed_meta or removed_enc:
+        fsync_dir(paths.files_dir)
+
+    if not (removed_record or removed_meta or removed_enc):
+        raise StorageError(
+            "FILE_NOT_FOUND",
+            f"No stored or incomplete entry found for file ID {valid_id}.",
+        )
+
+    return DeleteResult(
+        file_id=valid_id,
+        removed_record=removed_record,
+        removed_meta=removed_meta,
+        removed_enc=removed_enc,
+    )

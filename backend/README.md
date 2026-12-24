@@ -1,0 +1,137 @@
+# VaultNest Python Storage Layer (`backend/`)
+
+Opaque, server-side storage layer and CLI for VaultNest. It stores, lists, verifies, retrieves, and deletes client-encrypted `.enc` and `.meta.json` pairs **without ever decrypting anything or receiving passwords, keys, or plaintext**.
+
+No FastAPI, database, accounts, or web UI are included yet. The core storage functions live in `vaultnest_storage/storage.py` so FastAPI can import them directly later.
+
+---
+
+## Requirements
+
+- **Minimum Python version:** **Python 3.10+** (standard library only — zero third-party packages).
+- Tested on Linux. Uses POSIX atomic hard links (`os.link`) and directory `fsync`.
+
+## Setup
+
+No installation or virtual environment is required. Run commands from `backend/`:
+
+```bash
+cd backend
+python3 -m vaultnest_storage --help
+```
+
+All commands default to `./storage` (i.e. `backend/storage/`, which is ignored by git). Pass `--storage-dir <dir>` to use a different location.
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `python3 -m vaultnest_storage add <enc-file> <meta-file> [--storage-dir <dir>]` | Validate non-secret headers, copy `.enc` (1 MiB streaming buffer + inline SHA-256) and verbatim `.meta.json`, and publish the server record last. Never overwrites existing or incomplete entries. |
+| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all committed entries. |
+| `python3 -m vaultnest_storage get <file-id> --out <dir> [--storage-dir <dir>]` | Verify `.meta.json` and `.enc` sizes and SHA-256 digests, then atomically publish both into `<dir>`. Never overwrites existing output files and leaves no partial output on failure. |
+| `python3 -m vaultnest_storage delete <file-id> [--storage-dir <dir>]` | Remove the server record, `.meta.json`, and `.enc`. Also cleans up leftover incomplete files that have no server record. |
+
+## Examples
+
+### Store a client-encrypted file pair
+
+```bash
+python3 -m vaultnest_storage add \
+  ../vault/files/<file-id>.enc \
+  ../vault/files/<file-id>.meta.json
+```
+
+### List stored files
+
+```bash
+python3 -m vaultnest_storage list
+```
+
+### Retrieve and verify a file pair
+
+```bash
+python3 -m vaultnest_storage get <file-id> --out ./retrieved
+```
+
+### Delete a stored file (or clean up an incomplete entry)
+
+```bash
+python3 -m vaultnest_storage delete <file-id>
+```
+
+### Using a custom storage directory
+
+```bash
+python3 -m vaultnest_storage list --storage-dir /path/to/storage
+```
+
+## Programmatic Reuse (for Future FastAPI)
+
+The storage module does not install signal handlers (so Uvicorn can manage signals itself) and exposes plain functions returning frozen dataclasses:
+
+```python
+from vaultnest_storage import add_file, delete_file, get_file, list_files, StorageError
+
+record = add_file("path/to/id.enc", "path/to/id.meta.json", storage_dir="storage")
+records = list_files(storage_dir="storage")
+result = get_file(record.file_id, "out_dir", storage_dir="storage")
+deleted = delete_file(record.file_id, storage_dir="storage")
+```
+
+For full design details, folder layout, server record format, and failure handling, see [docs/STORAGE.md](docs/STORAGE.md).
+
+---
+
+## Verifying That a Retrieved File Still Decrypts With the TypeScript CLI
+
+The TypeScript CLI (`dist/src/cli/index.js`) always reads from `./vault` relative to the current working directory. To confirm end-to-end compatibility without touching your original `./vault/files/` pair:
+
+1. From the repo root, initialize a vault and encrypt a sample file (if you have not already done so):
+
+   ```bash
+   npm run build
+   node dist/src/cli/index.js init
+   node dist/src/cli/index.js encrypt ./sample.pdf
+   # Note the printed 32-char lowercase hex <file-id>
+   ```
+
+2. Add the encrypted pair to the Python storage layer:
+
+   ```bash
+   python3 -m vaultnest_storage add \
+     ../vault/files/<file-id>.enc \
+     ../vault/files/<file-id>.meta.json \
+     --storage-dir ./storage
+   ```
+
+   (Run from `backend/`, or adjust paths accordingly.)
+
+3. Create a clean temporary verification directory with only your client `vault.json` (never uploaded to the server) and retrieve the pair from Python storage into its `vault/files/` directory:
+
+   ```bash
+   mkdir -p /tmp/vn-verify/vault/files /tmp/vn-verify/restored
+   cp /path/to/VaultNest/vault/vault.json /tmp/vn-verify/vault/vault.json
+
+   python3 -m vaultnest_storage get <file-id> \
+     --storage-dir /path/to/VaultNest/backend/storage \
+     --out /tmp/vn-verify/vault/files
+   ```
+
+4. Decrypt using the existing TypeScript CLI from `/tmp/vn-verify` and compare SHA-256 digests:
+
+   ```bash
+   cd /tmp/vn-verify
+   node /path/to/VaultNest/dist/src/cli/index.js decrypt <file-id> --out ./restored
+
+   sha256sum /path/to/VaultNest/sample.pdf ./restored/sample.pdf
+   ```
+
+   Both SHA-256 checksums should match identically.
+
+## Running the Tests
+
+From `backend/`:
+
+```bash
+python3 -m unittest discover -s tests -v
+```

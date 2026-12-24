@@ -1,0 +1,694 @@
+"""unittest suite for the VaultNest Python opaque storage layer (Python 3.10+)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from vaultnest_storage import (  # noqa: E402
+    CHUNK_SIZE,
+    CIPHER_NAME,
+    FORMAT_VERSION,
+    MAX_META_BYTES,
+    StorageError,
+    add_file,
+    atomic,
+    cleanup_active_temp_files,
+    delete_file,
+    get_file,
+    get_storage_paths,
+    list_files,
+    storage,
+)
+
+
+def make_enc_container(
+    file_id: str,
+    payload: bytes = b"opaque-ciphertext",
+    *,
+    magic: bytes = b"VNST",
+    version: int = FORMAT_VERSION,
+    chunk_size: int = CHUNK_SIZE,
+) -> bytes:
+    """Build a synthetic .enc container with valid framing header (opaque body)."""
+    header = magic + bytes([version]) + bytes.fromhex(file_id) + struct.pack(">I", chunk_size)
+    return header + payload
+
+
+def make_meta_bytes(
+    file_id: str,
+    *,
+    version: object = FORMAT_VERSION,
+    cipher: object = CIPHER_NAME,
+    chunk_size: object = CHUNK_SIZE,
+    extra_padding: int = 0,
+    created_at: str = "2026-12-24T12:00:00.000Z",
+    preserve_unusual_format: bool = False,
+) -> bytes:
+    """Build a synthetic v1 .meta.json payload with opaque wrapped key and filename."""
+    obj = {
+        "version": version,
+        "encryptedFilename": {
+            "nonce": base64.b64encode(b"n" * 24).decode("ascii"),
+            "ciphertext": base64.b64encode(b"f" * 80).decode("ascii"),
+        },
+        "fileId": file_id,
+        "cipher": cipher,
+        "chunkSize": chunk_size,
+        "createdAt": created_at,
+        "encryptedFileKey": {
+            "nonce": base64.b64encode(b"k" * 24).decode("ascii"),
+            "ciphertext": base64.b64encode(b"c" * 48).decode("ascii"),
+        },
+    }
+    if preserve_unusual_format:
+        # Deliberately keep non-canonical spacing and key order to prove verbatim copy.
+        raw = json.dumps(obj, separators=(" , ", " : ")).encode("utf-8")
+    else:
+        raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
+
+    if extra_padding > 0:
+        # Add trailing ASCII spaces (valid JSON whitespace) to reach exact byte sizes.
+        raw = raw + (b" " * extra_padding)
+    return raw
+
+
+class VaultNestStorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.storage_dir = self.root / "storage"
+        self.client_dir = self.root / "client"
+        self.out_dir = self.root / "out"
+        self.client_dir.mkdir()
+        self.out_dir.mkdir()
+
+    def tearDown(self) -> None:
+        cleanup_active_temp_files()
+        self._tmp.cleanup()
+
+    def _write_pair(
+        self,
+        file_id: str | None = None,
+        *,
+        enc_bytes: bytes | None = None,
+        meta_bytes: bytes | None = None,
+        preserve_unusual_format: bool = False,
+    ) -> tuple[str, Path, Path, bytes, bytes]:
+        fid = file_id or secrets.token_hex(16)
+        eb = enc_bytes if enc_bytes is not None else make_enc_container(fid)
+        mb = (
+            meta_bytes
+            if meta_bytes is not None
+            else make_meta_bytes(fid, preserve_unusual_format=preserve_unusual_format)
+        )
+        enc_path = self.client_dir / f"{fid}.enc"
+        meta_path = self.client_dir / f"{fid}.meta.json"
+        enc_path.write_bytes(eb)
+        meta_path.write_bytes(mb)
+        return fid, enc_path, meta_path, eb, mb
+
+    def _assert_dir_empty(self, directory: Path) -> None:
+        entries = list(directory.iterdir()) if directory.exists() else []
+        self.assertEqual(entries, [], f"Expected {directory} to be empty, found {entries}")
+
+    # --- Round trips & layout ---
+
+    def test_add_list_get_round_trip_preserves_exact_bytes(self) -> None:
+        fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair(
+            preserve_unusual_format=True
+        )
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        self.assertEqual(rec.file_id, fid)
+        self.assertEqual(rec.stored_size, len(enc_bytes))
+        self.assertEqual(rec.sha256, hashlib.sha256(enc_bytes).hexdigest())
+        self.assertEqual(rec.meta_size, len(meta_bytes))
+        self.assertEqual(rec.meta_sha256, hashlib.sha256(meta_bytes).hexdigest())
+        self.assertTrue(rec.uploaded_at.endswith("Z"))
+
+        paths = get_storage_paths(self.storage_dir)
+        self.assertEqual((paths.files_dir / f"{fid}.meta.json").read_bytes(), meta_bytes)
+        self.assertTrue((paths.records_dir / f"{fid}.server.json").exists())
+
+        record_json = json.loads((paths.records_dir / f"{fid}.server.json").read_text("utf-8"))
+        self.assertEqual(
+            set(record_json.keys()),
+            {"fileId", "storedSize", "sha256", "metaSize", "metaSha256", "uploadedAt"},
+        )
+
+        listed = list_files(storage_dir=self.storage_dir)
+        self.assertEqual(listed, [rec])
+
+        result = get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(result.enc_path.read_bytes(), enc_bytes)
+        self.assertEqual(result.meta_path.read_bytes(), meta_bytes)
+        self.assertEqual(result.sha256, rec.sha256)
+        self.assertEqual(result.meta_sha256, rec.meta_sha256)
+
+    def test_empty_plaintext_container_round_trip(self) -> None:
+        # Format v1 empty file: 25B header + 5B rec header + 24B nonce + 16B tag = 70 bytes.
+        empty_record = bytes([0x01]) + struct.pack(">I", 16) + (b"\xaa" * 24) + (b"\xbb" * 16)
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc_container(fid, payload=empty_record)
+        self.assertEqual(len(enc_bytes), 70)
+        fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair(
+            fid, enc_bytes=enc_bytes
+        )
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(rec.stored_size, 70)
+
+        result = get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(result.enc_path.read_bytes(), enc_bytes)
+        self.assertEqual(result.meta_path.read_bytes(), meta_bytes)
+
+    def test_large_multi_chunk_streaming_round_trip(self) -> None:
+        # 5 MiB + 12345 bytes spans >5 passes of the 1 MiB reused buffer and >1 4 MiB chunk.
+        fid = secrets.token_hex(16)
+        enc_src = self.client_dir / f"{fid}.enc"
+        meta_bytes = make_meta_bytes(fid)
+        meta_src = self.client_dir / f"{fid}.meta.json"
+        meta_src.write_bytes(meta_bytes)
+
+        header = make_enc_container(fid, payload=b"")
+        hasher = hashlib.sha256()
+        total_size = 0
+        block = os.urandom(1024 * 1024)
+        tail = os.urandom(12345)
+
+        with enc_src.open("wb") as fh:
+            fh.write(header)
+            hasher.update(header)
+            total_size += len(header)
+            for _ in range(5):
+                fh.write(block)
+                hasher.update(block)
+                total_size += len(block)
+            fh.write(tail)
+            hasher.update(tail)
+            total_size += len(tail)
+
+        expected_sha = hasher.hexdigest()
+
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(rec.stored_size, total_size)
+        self.assertEqual(rec.sha256, expected_sha)
+
+        result = get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(result.stored_size, total_size)
+        self.assertEqual(result.sha256, expected_sha)
+
+        out_hasher = hashlib.sha256()
+        with result.enc_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_hasher.update(chunk)
+        self.assertEqual(out_hasher.hexdigest(), expected_sha)
+        self.assertEqual(result.meta_path.read_bytes(), meta_bytes)
+
+    # --- Duplicates & no-overwrite guarantees ---
+
+    def test_duplicate_add_refuses_overwrite(self) -> None:
+        fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair()
+        original = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        alt_enc = self.client_dir / "alt.enc"
+        alt_enc.write_bytes(make_enc_container(fid, payload=b"different-bytes"))
+        with self.assertRaises(StorageError) as ctx:
+            add_file(alt_enc, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "DUPLICATE_FILE")
+
+        # Original stored bytes and record must remain intact.
+        paths = get_storage_paths(self.storage_dir)
+        self.assertEqual((paths.files_dir / f"{fid}.enc").read_bytes(), enc_bytes)
+        self.assertEqual((paths.files_dir / f"{fid}.meta.json").read_bytes(), meta_bytes)
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [original])
+
+    def test_get_refuses_to_overwrite_existing_enc_or_meta(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        existing_enc = self.out_dir / f"{fid}.enc"
+        existing_enc.write_bytes(b"preexisting-enc")
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "FILE_EXISTS")
+        self.assertEqual(existing_enc.read_bytes(), b"preexisting-enc")
+        self.assertFalse((self.out_dir / f"{fid}.meta.json").exists())
+
+        existing_enc.unlink()
+        existing_meta = self.out_dir / f"{fid}.meta.json"
+        existing_meta.write_bytes(b"preexisting-meta")
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "FILE_EXISTS")
+        self.assertEqual(existing_meta.read_bytes(), b"preexisting-meta")
+        self.assertFalse((self.out_dir / f"{fid}.enc").exists())
+
+    # --- Invalid IDs, headers, metadata & symlinks ---
+
+    def test_invalid_file_ids_rejected(self) -> None:
+        valid = secrets.token_hex(16)
+        bad_ids = [
+            "",
+            "../" + valid,
+            "../../etc/passwd",
+            valid + "\n",
+            valid.upper(),
+            valid[:-1],
+            valid + "a",
+            "g" * 32,
+            f"{valid[:16]}/{valid[16:]}",
+            f"{valid[:16]}\x00{valid[16:]}",
+        ]
+        for bad in bad_ids:
+            with self.subTest(bad_id=bad):
+                with self.assertRaises(StorageError) as ctx:
+                    get_file(bad, self.out_dir, storage_dir=self.storage_dir)
+                self.assertEqual(ctx.exception.code, "INVALID_FILE_ID")
+
+                with self.assertRaises(StorageError) as ctx:
+                    delete_file(bad, storage_dir=self.storage_dir)
+                self.assertEqual(ctx.exception.code, "INVALID_FILE_ID")
+
+    def test_invalid_metadata_and_headers_rejected(self) -> None:
+        fid = secrets.token_hex(16)
+        other_fid = secrets.token_hex(16)
+
+        # Mismatched fileId between .enc header and .meta.json
+        _, enc_src, meta_src, _, _ = self._write_pair(
+            fid, enc_bytes=make_enc_container(other_fid)
+        )
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "FILE_ID_MISMATCH")
+
+        # Wrong chunkSize in .meta.json
+        _, enc_src, meta_src, _, _ = self._write_pair(
+            fid, meta_bytes=make_meta_bytes(fid, chunk_size=1024 * 1024)
+        )
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_CHUNK_SIZE")
+
+        # Wrong chunkSize in .enc header
+        _, enc_src, meta_src, _, _ = self._write_pair(
+            fid, enc_bytes=make_enc_container(fid, chunk_size=8 * 1024 * 1024)
+        )
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_CHUNK_SIZE")
+
+        # Boolean True must not pass integer version == 1 check
+        _, enc_src, meta_src, _, _ = self._write_pair(
+            fid, meta_bytes=make_meta_bytes(fid, version=True)
+        )
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_METADATA")
+
+        # Bad magic bytes in .enc
+        _, enc_src, meta_src, _, _ = self._write_pair(
+            fid, enc_bytes=make_enc_container(fid, magic=b"NOPE")
+        )
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_HEADER")
+
+        # Truncated .enc header
+        _, enc_src, meta_src, _, _ = self._write_pair(fid, enc_bytes=b"VNST\x01")
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_HEADER")
+
+        # Invalid JSON in .meta.json
+        _, enc_src, meta_src, _, _ = self._write_pair(fid, meta_bytes=b"{not-json")
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_JSON")
+
+        # Nothing should have been stored or listed
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+    def test_symlink_source_refused(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        sym_enc = self.client_dir / "link.enc"
+        sym_enc.symlink_to(enc_src)
+        with self.assertRaises(StorageError) as ctx:
+            add_file(sym_enc, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_FILE")
+
+    # --- Point 1: Incomplete entries (leftover files without server record) ---
+
+    def test_incomplete_entries_detected_hidden_from_list_and_deletable(self) -> None:
+        cases = ("enc_only", "meta_only", "both")
+        for case in cases:
+            with self.subTest(case=case):
+                local_storage = self.root / f"storage_{case}"
+                paths = get_storage_paths(local_storage)
+                paths.files_dir.mkdir(parents=True)
+                paths.records_dir.mkdir(parents=True)
+
+                fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair()
+                if case in ("enc_only", "both"):
+                    (paths.files_dir / f"{fid}.enc").write_bytes(b"leftover-enc")
+                if case in ("meta_only", "both"):
+                    (paths.files_dir / f"{fid}.meta.json").write_bytes(b"leftover-meta")
+
+                # Must NOT appear in list.
+                self.assertEqual(list_files(storage_dir=local_storage), [])
+
+                # add must report INCOMPLETE_ENTRY and must NOT overwrite leftovers.
+                with self.assertRaises(StorageError) as ctx:
+                    add_file(enc_src, meta_src, storage_dir=local_storage)
+                self.assertEqual(ctx.exception.code, "INCOMPLETE_ENTRY")
+                self.assertIn("delete", ctx.exception.message.lower())
+                if case in ("enc_only", "both"):
+                    self.assertEqual((paths.files_dir / f"{fid}.enc").read_bytes(), b"leftover-enc")
+                if case in ("meta_only", "both"):
+                    self.assertEqual(
+                        (paths.files_dir / f"{fid}.meta.json").read_bytes(), b"leftover-meta"
+                    )
+
+                # get must report INCOMPLETE_ENTRY and leave no output.
+                with self.assertRaises(StorageError) as ctx:
+                    get_file(fid, self.out_dir, storage_dir=local_storage)
+                self.assertEqual(ctx.exception.code, "INCOMPLETE_ENTRY")
+                self._assert_dir_empty(self.out_dir)
+
+                # delete must remove the leftover files and mark was_incomplete=True.
+                deleted = delete_file(fid, storage_dir=local_storage)
+                self.assertTrue(deleted.was_incomplete)
+                self.assertFalse(deleted.removed_record)
+                self._assert_dir_empty(paths.files_dir)
+
+                # After cleanup, re-adding must succeed cleanly.
+                rec = add_file(enc_src, meta_src, storage_dir=local_storage)
+                self.assertEqual(rec.file_id, fid)
+                self.assertEqual(rec.stored_size, len(enc_bytes))
+                self.assertEqual(rec.meta_size, len(meta_bytes))
+
+    # --- Point 3: Corruption of .enc, .meta.json (SHA-256), and .server.json ---
+
+    def test_enc_corruption_and_truncation_fail_without_partial_output(self) -> None:
+        fid, enc_src, meta_src, enc_bytes, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        stored_enc = get_storage_paths(self.storage_dir).files_dir / f"{fid}.enc"
+
+        # Flip one byte in stored .enc
+        corrupted = bytearray(enc_bytes)
+        corrupted[-1] ^= 0x01
+        stored_enc.write_bytes(bytes(corrupted))
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
+        self._assert_dir_empty(self.out_dir)
+
+        # Truncate stored .enc
+        stored_enc.write_bytes(enc_bytes[:-5])
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
+        self._assert_dir_empty(self.out_dir)
+
+        # Remove stored .enc
+        stored_enc.unlink()
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
+        self._assert_dir_empty(self.out_dir)
+
+    def test_meta_corruption_detected_by_sha256_without_partial_output(self) -> None:
+        fid, enc_src, meta_src, _, meta_bytes = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        stored_meta = get_storage_paths(self.storage_dir).files_dir / f"{fid}.meta.json"
+
+        # Same length valid-JSON change (replace trailing newline with space) — caught by SHA-256!
+        tampered = meta_bytes[:-1] + b" "
+        self.assertEqual(len(tampered), len(meta_bytes))
+        self.assertNotEqual(tampered, meta_bytes)
+        stored_meta.write_bytes(tampered)
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_METADATA")
+        self._assert_dir_empty(self.out_dir)
+
+        # Extra whitespace (different size + hash)
+        stored_meta.write_bytes(meta_bytes + b" ")
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_METADATA")
+        self._assert_dir_empty(self.out_dir)
+
+        # Missing stored .meta.json
+        stored_meta.unlink()
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_METADATA")
+        self._assert_dir_empty(self.out_dir)
+
+    def test_corrupt_server_record_rejected(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        record_path = get_storage_paths(self.storage_dir).records_dir / f"{fid}.server.json"
+        record_path.write_bytes(b"{corrupt")
+
+        with self.assertRaises(StorageError) as ctx:
+            list_files(storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_JSON")
+
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "INVALID_JSON")
+
+    # --- Point 4: 64 KiB cap on .meta.json ---
+
+    def test_meta_64kib_size_limit(self) -> None:
+        fid = secrets.token_hex(16)
+        base_meta = make_meta_bytes(fid)
+        exact_pad = MAX_META_BYTES - len(base_meta)
+        self.assertGreater(exact_pad, 0)
+
+        # Exactly 64 KiB must succeed on add and get.
+        exact_meta = make_meta_bytes(fid, extra_padding=exact_pad)
+        self.assertEqual(len(exact_meta), MAX_META_BYTES)
+        fid, enc_src, meta_src, _, _ = self._write_pair(fid, meta_bytes=exact_meta)
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(rec.meta_size, MAX_META_BYTES)
+        res = get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(res.meta_path.read_bytes(), exact_meta)
+
+        # 64 KiB + 1 byte must be rejected before JSON parsing on add.
+        fid2 = secrets.token_hex(16)
+        oversized_meta = make_meta_bytes(fid2, extra_padding=MAX_META_BYTES - len(base_meta) + 1)
+        self.assertEqual(len(oversized_meta), MAX_META_BYTES + 1)
+        _, enc2, meta2, _, _ = self._write_pair(fid2, meta_bytes=oversized_meta)
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc2, meta2, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "FILE_TOO_LARGE")
+
+        # Stored .meta.json inflated past 64 KiB must be rejected on get.
+        stored_meta = get_storage_paths(self.storage_dir).files_dir / f"{fid}.meta.json"
+        stored_meta.write_bytes(exact_meta + b" ")
+        out2 = self.root / "out2"
+        out2.mkdir()
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, out2, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "FILE_TOO_LARGE")
+        self._assert_dir_empty(out2)
+
+    # --- Point 5: Directory fsync called on publish and delete ---
+
+    def test_directory_fsync_called_on_add_get_and_delete(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        paths = get_storage_paths(self.storage_dir)
+
+        with mock.patch.object(storage, "fsync_dir", wraps=atomic.fsync_dir) as spy_storage, \
+             mock.patch.object(atomic, "fsync_dir", wraps=atomic.fsync_dir) as spy_atomic:
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            synced_add = [c.args[0] for c in spy_atomic.call_args_list]
+            self.assertIn(paths.files_dir, synced_add)
+            self.assertIn(paths.records_dir, synced_add)
+
+            spy_storage.reset_mock()
+            spy_atomic.reset_mock()
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+            self.assertIn(self.out_dir, [c.args[0] for c in spy_storage.call_args_list])
+
+            spy_storage.reset_mock()
+            spy_atomic.reset_mock()
+            delete_file(fid, storage_dir=self.storage_dir)
+            self.assertIn(paths.records_dir, [c.args[0] for c in spy_atomic.call_args_list])
+            self.assertIn(paths.files_dir, [c.args[0] for c in spy_storage.call_args_list])
+
+    # --- Interrupted / failed writes ---
+
+    def test_interrupted_add_mid_stream_leaves_no_files_or_list_entry(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+
+        def boom(*_args: object, **_kwargs: object) -> int:
+            raise OSError("simulated disk error")
+
+        with mock.patch.object(storage, "copy_and_hash_stream", side_effect=boom):
+            with self.assertRaises(OSError):
+                add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        paths = get_storage_paths(self.storage_dir)
+        self._assert_dir_empty(paths.files_dir)
+        self._assert_dir_empty(paths.records_dir)
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+    def test_interrupted_add_rolls_back_enc_and_meta_on_record_publish_failure(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        real_write_atomic = atomic.write_new_bytes_atomic
+        calls = 0
+
+        def fail_on_record(dest_path: Path, data: bytes, *, sync_dir: bool = True) -> None:
+            nonlocal calls
+            calls += 1
+            if str(dest_path).endswith(".server.json"):
+                raise OSError("simulated crash before commit")
+            real_write_atomic(dest_path, data, sync_dir=sync_dir)
+
+        with mock.patch.object(storage, "write_new_bytes_atomic", side_effect=fail_on_record):
+            with self.assertRaises(OSError):
+                add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        paths = get_storage_paths(self.storage_dir)
+        self.assertGreaterEqual(calls, 2)
+        self._assert_dir_empty(paths.files_dir)
+        self._assert_dir_empty(paths.records_dir)
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+    def test_interrupted_get_rolls_back_enc_on_meta_publish_failure(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        real_publish = atomic.publish_new_file_no_overwrite
+
+        def fail_on_meta(tmp_path: Path, dest_path: Path, *, sync_dir: bool = True) -> None:
+            if str(dest_path).endswith(".meta.json"):
+                raise OSError("simulated failure publishing meta")
+            real_publish(tmp_path, dest_path, sync_dir=sync_dir)
+
+        with mock.patch.object(storage, "publish_new_file_no_overwrite", side_effect=fail_on_meta):
+            with self.assertRaises(OSError):
+                get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+
+        self._assert_dir_empty(self.out_dir)
+
+    def test_stale_tmp_files_ignored_by_list_and_active_cleanup_works(self) -> None:
+        paths = get_storage_paths(self.storage_dir)
+        paths.files_dir.mkdir(parents=True)
+        paths.records_dir.mkdir(parents=True)
+        (paths.records_dir / f".{secrets.token_hex(16)}.tmp").write_bytes(b"stale")
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+        tmp_path, handle = atomic.create_temp_file(paths.files_dir)
+        handle.close()
+        self.assertTrue(tmp_path.exists())
+        cleanup_active_temp_files()
+        self.assertFalse(tmp_path.exists())
+
+    # --- Point 2: Library must NOT install signal handlers ---
+
+    def test_library_does_not_modify_signal_handlers(self) -> None:
+        before_int = signal.getsignal(signal.SIGINT)
+        before_term = signal.getsignal(signal.SIGTERM)
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        list_files(storage_dir=self.storage_dir)
+        get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        delete_file(fid, storage_dir=self.storage_dir)
+        self.assertIs(signal.getsignal(signal.SIGINT), before_int)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before_term)
+
+    # --- Delete ---
+
+    def test_delete_removes_all_and_reports_missing(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        res = delete_file(fid, storage_dir=self.storage_dir)
+        self.assertEqual(res.file_id, fid)
+        self.assertTrue(res.removed_record)
+        self.assertTrue(res.removed_meta)
+        self.assertTrue(res.removed_enc)
+        self.assertFalse(res.was_incomplete)
+
+        paths = get_storage_paths(self.storage_dir)
+        self._assert_dir_empty(paths.files_dir)
+        self._assert_dir_empty(paths.records_dir)
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+        with self.assertRaises(StorageError) as ctx:
+            delete_file(fid, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "FILE_NOT_FOUND")
+
+    # --- CLI integration tests ---
+
+    def test_cli_end_to_end_and_incomplete_cleanup(self) -> None:
+        fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair()
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+        def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-m", "vaultnest_storage", *args],
+                cwd=BACKEND_DIR,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        proc = run_cli("add", str(enc_src), str(meta_src), "--storage-dir", str(self.storage_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(fid, proc.stdout)
+
+        # --storage-dir before subcommand also works.
+        proc = run_cli("--storage-dir", str(self.storage_dir), "list")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(fid, proc.stdout)
+        self.assertIn(str(len(enc_bytes)), proc.stdout)
+
+        proc = run_cli(
+            "get", fid, "--out", str(self.out_dir), "--storage-dir", str(self.storage_dir)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.out_dir / f"{fid}.enc").read_bytes(), enc_bytes)
+        self.assertEqual((self.out_dir / f"{fid}.meta.json").read_bytes(), meta_bytes)
+
+        # Duplicate add returns non-zero.
+        proc = run_cli("add", str(enc_src), str(meta_src), "--storage-dir", str(self.storage_dir))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DUPLICATE_FILE", proc.stderr)
+
+        proc = run_cli("delete", fid, "--storage-dir", str(self.storage_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Delete incomplete entry via CLI.
+        paths = get_storage_paths(self.storage_dir)
+        (paths.files_dir / f"{fid}.enc").write_bytes(b"orphan")
+        proc = run_cli("delete", fid, "--storage-dir", str(self.storage_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("incomplete entry", proc.stdout.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
