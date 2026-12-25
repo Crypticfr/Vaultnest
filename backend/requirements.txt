@@ -1,0 +1,7 @@
+# Minimum Python: 3.11+
+# Versions pinned to releases at least two weeks old as of 2026-12-25.
+fastapi==0.168.0
+uvicorn==0.56.0
+python-multipart==0.0.34
+# Test dependency (used by fastapi.testclient.TestClient)
+httpx==0.29.0

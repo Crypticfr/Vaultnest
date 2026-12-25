@@ -1,0 +1,428 @@
+"""unittest suite for the VaultNest FastAPI storage layer (requires backend/requirements.txt).
+
+Run from backend/ with the virtualenv activated:
+    python3 -B -W error -m unittest tests/test_api.py -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import secrets
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from vaultnest_api import ApiSettings, create_app  # noqa: E402
+from vaultnest_api.upload import MULTIPART_OVERHEAD_BYTES, handle_streaming_upload  # noqa: E402
+from vaultnest_storage import (  # noqa: E402
+    CHUNK_SIZE,
+    CIPHER_NAME,
+    FORMAT_VERSION,
+    MAX_META_BYTES,
+    get_storage_paths,
+)
+
+
+def make_enc(file_id: str, payload: bytes = b"opaque-ciphertext") -> bytes:
+    header = (
+        b"VNST"
+        + bytes([FORMAT_VERSION])
+        + bytes.fromhex(file_id)
+        + struct.pack(">I", CHUNK_SIZE)
+    )
+    return header + payload
+
+
+def make_meta(file_id: str, *, extra_padding: int = 0) -> bytes:
+    obj = {
+        "version": FORMAT_VERSION,
+        "fileId": file_id,
+        "cipher": CIPHER_NAME,
+        "chunkSize": CHUNK_SIZE,
+        "createdAt": "2026-12-25T08:00:00.000Z",
+        "encryptedFileKey": {
+            "nonce": base64.b64encode(b"k" * 24).decode("ascii"),
+            "ciphertext": base64.b64encode(b"c" * 48).decode("ascii"),
+        },
+        "encryptedFilename": {
+            "nonce": base64.b64encode(b"n" * 24).decode("ascii"),
+            "ciphertext": base64.b64encode(b"f" * 80).decode("ascii"),
+        },
+    }
+    raw = json.dumps(obj, separators=(" , ", " : ")).encode("utf-8")
+    return raw + (b" " * extra_padding)
+
+
+def build_multipart_body(
+    parts: list[tuple[str, str, bytes]],
+    boundary: str = "vaultnest-test-boundary",
+) -> tuple[bytes, str]:
+    """Build a raw multipart/form-data body in explicit part order."""
+    chunks: list[bytes] = []
+    for field_name, filename, data in parts:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("ascii")
+        )
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+class VaultNestApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.storage_dir = self.root / "storage"
+        self.max_upload_bytes = 2 * 1024 * 1024  # 2 MiB for fast limit testing
+        self.settings = ApiSettings(
+            storage_dir=self.storage_dir,
+            max_upload_bytes=self.max_upload_bytes,
+            host="127.0.0.1",
+            port=8000,
+        )
+        self.app = create_app(self.settings)
+        self.client = TestClient(self.app, base_url="http://127.0.0.1:8000")
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self._tmp.cleanup()
+
+    def _assert_no_tmp_files(self) -> None:
+        paths = get_storage_paths(self.storage_dir)
+        for directory in (paths.files_dir, paths.records_dir):
+            if directory.exists():
+                tmps = [p for p in directory.iterdir() if p.name.endswith(".tmp")]
+                self.assertEqual(tmps, [], f"Leftover temp files in {directory}: {tmps}")
+
+    def _assert_no_server_path(self, text: str) -> None:
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn(str(self.storage_dir), text)
+
+    def _upload(
+        self,
+        file_id: str | None = None,
+        *,
+        enc_bytes: bytes | None = None,
+        meta_bytes: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        meta_first: bool = False,
+    ) -> tuple[str, bytes, bytes, object]:
+        fid = file_id or secrets.token_hex(16)
+        eb = enc_bytes if enc_bytes is not None else make_enc(fid)
+        mb = meta_bytes if meta_bytes is not None else make_meta(fid)
+        parts = [
+            ("enc", f"{fid}.enc", eb),
+            ("meta", f"{fid}.meta.json", mb),
+        ]
+        if meta_first:
+            parts.reverse()
+        body, content_type = build_multipart_body(parts)
+        req_headers = {"Content-Type": content_type}
+        if headers:
+            req_headers.update(headers)
+        resp = self.client.post("/files", content=body, headers=req_headers)
+        return fid, eb, mb, resp
+
+    # --- Full CRUD round trips ---
+
+    def test_upload_list_download_delete_round_trip(self) -> None:
+        for meta_first in (False, True):
+            with self.subTest(meta_first=meta_first):
+                payload = os.urandom(128 * 1024)
+                fid, enc_bytes, meta_bytes, resp = self._upload(
+                    enc_bytes=make_enc(secrets.token_hex(16), payload=payload),
+                    meta_first=meta_first,
+                )
+                # Ensure meta and enc share the same file_id in this subtest.
+                self.assertEqual(resp.status_code, 400)
+                self._assert_no_tmp_files()
+
+                fid = secrets.token_hex(16)
+                enc_bytes = make_enc(fid, payload=payload)
+                meta_bytes = make_meta(fid)
+                fid, enc_bytes, meta_bytes, resp = self._upload(
+                    fid,
+                    enc_bytes=enc_bytes,
+                    meta_bytes=meta_bytes,
+                    meta_first=meta_first,
+                )
+                self.assertEqual(resp.status_code, 201, resp.text)
+                self.assertNotIn("access-control-allow-origin", resp.headers)
+                rec = resp.json()
+                self.assertEqual(rec["fileId"], fid)
+                self.assertEqual(rec["storedSize"], len(enc_bytes))
+                self.assertEqual(rec["sha256"], hashlib.sha256(enc_bytes).hexdigest())
+                self.assertEqual(rec["metaSha256"], hashlib.sha256(meta_bytes).hexdigest())
+                self._assert_no_server_path(resp.text)
+
+                listed = self.client.get("/files")
+                self.assertEqual(listed.status_code, 200)
+                self.assertIn(fid, [item["fileId"] for item in listed.json()["files"]])
+
+                dl_enc = self.client.get(f"/files/{fid}")
+                self.assertEqual(dl_enc.status_code, 200)
+                self.assertEqual(dl_enc.content, enc_bytes)
+                self.assertEqual(dl_enc.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(dl_enc.headers.get("content-length"), str(len(enc_bytes)))
+
+                dl_meta = self.client.get(f"/files/{fid}/meta")
+                self.assertEqual(dl_meta.status_code, 200)
+                self.assertEqual(dl_meta.content, meta_bytes)
+                self.assertEqual(dl_meta.headers.get("x-content-type-options"), "nosniff")
+
+                deleted = self.client.delete(f"/files/{fid}")
+                self.assertEqual(deleted.status_code, 200)
+                self.assertFalse(deleted.json()["wasIncomplete"])
+                self._assert_no_tmp_files()
+
+    # --- List skips bad records and logs them ---
+
+    def test_list_logs_bad_records_and_returns_valid_ones(self) -> None:
+        fid, _, _, resp = self._upload()
+        self.assertEqual(resp.status_code, 201)
+
+        paths = get_storage_paths(self.storage_dir)
+        (paths.records_dir / "junk.server.json").write_bytes(b"bad")
+
+        with self.assertLogs("vaultnest_api", level="WARNING") as logs:
+            listed = self.client.get("/files")
+
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual([item["fileId"] for item in listed.json()["files"]], [fid])
+        self.assertTrue(any("junk.server.json" in entry for entry in logs.output))
+
+    # --- Duplicates, invalid IDs, missing & incomplete entries ---
+
+    def test_duplicate_incomplete_missing_and_invalid_ids(self) -> None:
+        fid, enc_bytes, meta_bytes, resp = self._upload()
+        self.assertEqual(resp.status_code, 201)
+
+        # Duplicate upload -> 409, no path leak, no leftover temp file
+        _, _, _, dup = self._upload(fid, enc_bytes=enc_bytes, meta_bytes=meta_bytes)
+        self.assertEqual(dup.status_code, 409)
+        self.assertEqual(dup.json()["error"]["code"], "DUPLICATE_FILE")
+        self._assert_no_server_path(dup.text)
+        self._assert_no_tmp_files()
+
+        # Missing file -> 404
+        missing_id = secrets.token_hex(16)
+        for endpoint in (f"/files/{missing_id}", f"/files/{missing_id}/meta"):
+            r = self.client.get(endpoint)
+            self.assertEqual(r.status_code, 404)
+            self._assert_no_server_path(r.text)
+        self.assertEqual(self.client.delete(f"/files/{missing_id}").status_code, 404)
+
+        # Invalid IDs -> 400 (or 404 when the HTTP router rejects %2F traversal before the handler)
+        for bad_id in ("UPPER" + "0" * 27, "not-a-hex-id", "g" * 32, secrets.token_hex(16) + "%0A"):
+            r = self.client.get(f"/files/{bad_id}")
+            self.assertEqual(r.status_code, 400, f"Expected 400 for {bad_id}, got {r.status_code}")
+            self._assert_no_server_path(r.text)
+
+        traversal = self.client.get("/files/..%2F..%2Fetc%2Fpasswd")
+        self.assertIn(traversal.status_code, (400, 404))
+        self._assert_no_server_path(traversal.text)
+
+        # Incomplete entry -> 409 on upload/download, deletable via DELETE
+        orphan_id = secrets.token_hex(16)
+        paths = get_storage_paths(self.storage_dir)
+        (paths.files_dir / f"{orphan_id}.enc").write_bytes(b"orphan")
+
+        _, _, _, inc_up = self._upload(orphan_id)
+        self.assertEqual(inc_up.status_code, 409)
+        self.assertEqual(inc_up.json()["error"]["code"], "INCOMPLETE_ENTRY")
+        self.assertEqual(self.client.get(f"/files/{orphan_id}").status_code, 409)
+        self.assertEqual(self.client.get(f"/files/{orphan_id}/meta").status_code, 409)
+
+        del_inc = self.client.delete(f"/files/{orphan_id}")
+        self.assertEqual(del_inc.status_code, 200)
+        self.assertTrue(del_inc.json()["wasIncomplete"])
+        self._assert_no_tmp_files()
+
+    # --- Corruption & pre-stream open check ---
+
+    def test_missing_or_corrupted_enc_and_meta(self) -> None:
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc(fid, payload=os.urandom(1500 * 1024))  # > 1 MiB (multi-chunk)
+        meta_bytes = make_meta(fid)
+        _, _, _, resp = self._upload(fid, enc_bytes=enc_bytes, meta_bytes=meta_bytes)
+        self.assertEqual(resp.status_code, 201)
+
+        paths = get_storage_paths(self.storage_dir)
+        stored_enc = paths.files_dir / f"{fid}.enc"
+        stored_meta = paths.files_dir / f"{fid}.meta.json"
+
+        # Corrupt .meta.json -> 500 JSON
+        stored_meta.write_bytes(meta_bytes[:-1] + b" ")
+        meta_resp = self.client.get(f"/files/{fid}/meta")
+        self.assertEqual(meta_resp.status_code, 500)
+        self.assertEqual(meta_resp.json()["error"]["code"], "CORRUPTED_METADATA")
+        self._assert_no_server_path(meta_resp.text)
+        stored_meta.write_bytes(meta_bytes)
+
+        # Corrupt last byte of multi-chunk .enc -> streaming aborts without final chunk
+        corrupted = bytearray(enc_bytes)
+        corrupted[-1] ^= 0x01
+        stored_enc.write_bytes(bytes(corrupted))
+        received_bytes = 0
+        with self.assertRaises(Exception):
+            with self.client.stream("GET", f"/files/{fid}") as stream_resp:
+                for chunk in stream_resp.iter_bytes():
+                    received_bytes += len(chunk)
+        self.assertLess(received_bytes, len(enc_bytes))
+
+        # Missing committed .enc -> 500 BEFORE streaming headers start
+        stored_enc.unlink()
+        missing_enc = self.client.get(f"/files/{fid}")
+        self.assertEqual(missing_enc.status_code, 500)
+        self.assertEqual(missing_enc.json()["error"]["code"], "CORRUPTED_FILE")
+        self._assert_no_server_path(missing_enc.text)
+
+    # --- Upload size limits & temp cleanup ---
+
+    def test_upload_size_limits_and_cleanup(self) -> None:
+        fid = secrets.token_hex(16)
+        oversized_enc = make_enc(fid, payload=b"x" * (self.max_upload_bytes + 10))
+        _, _, _, resp = self._upload(fid, enc_bytes=oversized_enc)
+        self.assertEqual(resp.status_code, 413)
+        self._assert_no_tmp_files()
+
+        # Oversized metadata (> 64 KiB)
+        fid2 = secrets.token_hex(16)
+        base_meta = make_meta(fid2)
+        too_big_meta = make_meta(fid2, extra_padding=MAX_META_BYTES - len(base_meta) + 1)
+        _, _, _, meta_resp = self._upload(fid2, meta_bytes=too_big_meta)
+        self.assertEqual(meta_resp.status_code, 413)
+        self._assert_no_tmp_files()
+
+        # Chunked streaming body exceeding limit with NO Content-Length header
+        fid3 = secrets.token_hex(16)
+        big_body, ct = build_multipart_body(
+            [
+                ("enc", f"{fid3}.enc", make_enc(fid3, payload=b"y" * (self.max_upload_bytes + MULTIPART_OVERHEAD_BYTES + 1024))),
+                ("meta", f"{fid3}.meta.json", make_meta(fid3)),
+            ]
+        )
+
+        async def _run_chunked_overflow() -> None:
+            class _FakeRequest:
+                headers = {"content-type": ct}
+
+                async def stream(self):
+                    step = 256 * 1024
+                    for idx in range(0, len(big_body), step):
+                        yield big_body[idx : idx + step]
+
+            with self.assertRaises(Exception) as ctx:
+                await handle_streaming_upload(_FakeRequest(), self.storage_dir, self.max_upload_bytes)
+            self.assertEqual(getattr(ctx.exception, "status_code", None), 413)
+
+        asyncio.run(_run_chunked_overflow())
+        self._assert_no_tmp_files()
+
+    def test_upload_disconnect_cleans_up_temp_file(self) -> None:
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc(fid, payload=b"z" * (1200 * 1024))
+        body, ct = build_multipart_body(
+            [
+                ("enc", f"{fid}.enc", enc_bytes),
+                ("meta", f"{fid}.meta.json", make_meta(fid)),
+            ]
+        )
+
+        async def _run_disconnect() -> None:
+            class _DisconnectingRequest:
+                headers = {"content-type": ct}
+
+                async def stream(self):
+                    # Deliver enough to flush a temp file onto disk, then cancel/disconnect.
+                    yield body[: 1100 * 1024]
+                    raise asyncio.CancelledError("client disconnected")
+
+            with self.assertRaises(asyncio.CancelledError):
+                await handle_streaming_upload(
+                    _DisconnectingRequest(), self.storage_dir, self.max_upload_bytes
+                )
+
+        asyncio.run(_run_disconnect())
+        self._assert_no_tmp_files()
+
+    # --- Security: loopback bind, Host header, exact Origin/Referer ---
+
+    def test_refuses_non_loopback_host_setting(self) -> None:
+        with self.assertRaises(ValueError):
+            ApiSettings(storage_dir=self.storage_dir, host="0.0.0.0")
+
+    def test_rejects_non_localhost_host_headers(self) -> None:
+        for bad_host in ("evil.example", "testserver", "127.0.0.1:99999", "evil@127.0.0.1:8000"):
+            resp = self.client.get("/files", headers={"Host": bad_host})
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for Host={bad_host!r}")
+            self.assertEqual(resp.json()["error"]["code"], "INVALID_HOST")
+
+        for good_host in ("127.0.0.1:8000", "localhost:8000", "[::1]:8000"):
+            resp = self.client.get("/files", headers={"Host": good_host})
+            self.assertEqual(resp.status_code, 200, f"Expected 200 for Host={good_host!r}")
+
+    def test_post_and_delete_require_exact_matching_origin(self) -> None:
+        fid, enc_bytes, meta_bytes, _ = self._upload(
+            headers={"Origin": "http://127.0.0.1:8000"}
+        )
+        # Same host+port+scheme succeeds
+        self.assertEqual(
+            self.client.delete(
+                f"/files/{fid}", headers={"Origin": "http://127.0.0.1:8000"}
+            ).status_code,
+            200,
+        )
+
+        # All mismatches must be rejected with 403 (including other localhost host/port/scheme!)
+        bad_origins = (
+            "http://127.0.0.1:8001",   # different port
+            "http://localhost:8000",   # different loopback host
+            "https://127.0.0.1:8000",  # different scheme
+            "https://evil.example",    # external origin
+            "null",                    # sandboxed opaque origin
+        )
+        for origin in bad_origins:
+            with self.subTest(origin=origin):
+                _, _, _, up_resp = self._upload(
+                    fid, enc_bytes=enc_bytes, meta_bytes=meta_bytes, headers={"Origin": origin}
+                )
+                self.assertEqual(up_resp.status_code, 403)
+                del_resp = self.client.delete(f"/files/{fid}", headers={"Origin": origin})
+                self.assertEqual(del_resp.status_code, 403)
+
+        # Mismatched Referer without Origin -> 403
+        _, _, _, ref_resp = self._upload(
+            fid,
+            enc_bytes=enc_bytes,
+            meta_bytes=meta_bytes,
+            headers={"Referer": "http://127.0.0.1:8001/page"},
+        )
+        self.assertEqual(ref_resp.status_code, 403)
+
+        # Cross-site Sec-Fetch-Site -> 403
+        del_cross = self.client.delete(
+            f"/files/{fid}", headers={"Sec-Fetch-Site": "cross-site"}
+        )
+        self.assertEqual(del_cross.status_code, 403)
+
+        self._assert_no_tmp_files()
+
+
+if __name__ == "__main__":
+    unittest.main()

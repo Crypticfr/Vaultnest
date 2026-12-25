@@ -10,9 +10,11 @@ import hashlib
 import hmac
 import json
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 from .atomic import (
     BUFFER_SIZE,
@@ -162,67 +164,33 @@ def _rollback_published(paths: list[Path]) -> None:
             pass
 
 
-def add_file(
-    enc_source: str | Path,
-    meta_source: str | Path,
+def commit_staged_enc(
+    tmp_enc_path: Path,
+    stored_size: int,
+    enc_sha256: str,
+    meta_bytes: bytes,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
 ) -> ServerRecord:
-    """Store an encrypted .enc blob and verbatim .meta.json under the client's fileId.
+    """Atomically commit an already-synced temp .enc file (in files/) with meta_bytes.
 
-    Commit order is .enc -> .meta.json -> .server.json so an interrupted or
-    failed add never appears in list_files(). On failure, temporary files and
-    any files already published by this call are rolled back.
+    Used by add_file_stream() and by the streaming multipart upload handler so
+    uploads are written to disk only once. Commit order is
+    .enc -> .meta.json -> .server.json, with BaseException rollback.
     """
     paths = get_storage_paths(storage_dir)
-    enc_src = Path(enc_source)
-    meta_src = Path(meta_source)
-
-    # Read client metadata with a strict 64 KiB cap before parsing JSON.
-    meta_bytes = read_regular_file_bounded(meta_src, MAX_META_BYTES, "metadata file")
     file_id = validate_client_metadata(meta_bytes)
     meta_size = len(meta_bytes)
     meta_sha256 = hashlib.sha256(meta_bytes).hexdigest()
-
-    # Fast-fail UX check before touching disk; race safety is enforced by os.link().
-    _raise_existing_entry_error(paths, file_id)
-
-    ensure_storage_dirs(paths)
 
     dest_enc = _enc_path(paths, file_id)
     dest_meta = _meta_path(paths, file_id)
     dest_record = _record_path(paths, file_id)
 
-    buf = bytearray(BUFFER_SIZE)
-    view = memoryview(buf)
-    enc_hasher = hashlib.sha256()
-
-    tmp_enc_path: Path | None = None
-    tmp_enc_handle = None
     published: list[Path] = []
-
+    enc_handed_off = False
     try:
-        with open_regular_file_readonly(enc_src, "encrypted file") as src_handle:
-            # Read and validate the 25-byte container header using the reused buffer
-            # so the first bytes are never read twice.
-            header_len = read_exact_into(src_handle, view[:CONTAINER_HEADER_BYTES])
-            validate_container_header(view[:header_len], file_id)
-
-            tmp_enc_path, tmp_enc_handle = create_temp_file(paths.files_dir)
-
-            header_view = view[:header_len]
-            enc_hasher.update(header_view)
-            write_all(tmp_enc_handle, header_view)
-
-            remaining_bytes = copy_and_hash_stream(
-                src_handle, tmp_enc_handle, buf, view, enc_hasher
-            )
-            stored_size = header_len + remaining_bytes
-            enc_sha256 = enc_hasher.hexdigest()
-
-            tmp_enc_handle.flush()
-            os.fsync(tmp_enc_handle.fileno())
-            tmp_enc_handle.close()
-            tmp_enc_handle = None
+        # Fast-fail UX check; atomic no-overwrite safety comes from os.link().
+        _raise_existing_entry_error(paths, file_id)
 
         try:
             publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
@@ -230,7 +198,7 @@ def add_file(
             if exc.code == "FILE_EXISTS":
                 _raise_existing_entry_error(paths, file_id)
             raise
-        tmp_enc_path = None
+        enc_handed_off = True
         published.append(dest_enc)
 
         # Write the client's exact .meta.json bytes (never re-serialized) so
@@ -264,14 +232,96 @@ def add_file(
 
         return record
     except BaseException:
-        # Catch BaseException (not just Exception) so SystemExit raised by CLI
-        # signal handlers and KeyboardInterrupt still clean up and roll back
-        # already-published files before propagating.
-        if tmp_enc_path is not None:
-            cleanup_temp_file(tmp_enc_path, tmp_enc_handle)
+        # Catch BaseException so SystemExit raised by CLI signal handlers and
+        # KeyboardInterrupt still clean up temp files and roll back published files.
+        if not enc_handed_off:
+            cleanup_temp_file(tmp_enc_path)
         if published:
             _rollback_published(published)
         raise
+
+
+def add_file_stream(
+    enc_stream: BinaryIO,
+    meta_bytes: bytes,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> ServerRecord:
+    """Store an encrypted .enc binary stream and verbatim .meta.json bytes.
+
+    Streams in a single pass with a reused 1 MiB buffer while computing SHA-256
+    and validating the 25-byte container header. Avoids writing an extra temp
+    copy when the caller already holds an open binary file object.
+    """
+    paths = get_storage_paths(storage_dir)
+    file_id = validate_client_metadata(meta_bytes)
+
+    # Fast-fail UX check before touching disk; race safety is enforced by os.link().
+    _raise_existing_entry_error(paths, file_id)
+    ensure_storage_dirs(paths)
+
+    buf = bytearray(BUFFER_SIZE)
+    view = memoryview(buf)
+    enc_hasher = hashlib.sha256()
+
+    tmp_enc_path: Path | None = None
+    tmp_enc_handle: BinaryIO | None = None
+    handed_off = False
+
+    try:
+        # Read and validate the 25-byte container header using the reused buffer
+        # so the first bytes are never read twice.
+        header_len = read_exact_into(enc_stream, view[:CONTAINER_HEADER_BYTES])
+        validate_container_header(view[:header_len], file_id)
+
+        tmp_enc_path, tmp_enc_handle = create_temp_file(paths.files_dir)
+
+        header_view = view[:header_len]
+        enc_hasher.update(header_view)
+        write_all(tmp_enc_handle, header_view)
+
+        remaining_bytes = copy_and_hash_stream(
+            enc_stream, tmp_enc_handle, buf, view, enc_hasher
+        )
+        stored_size = header_len + remaining_bytes
+        enc_sha256 = enc_hasher.hexdigest()
+
+        tmp_enc_handle.flush()
+        os.fsync(tmp_enc_handle.fileno())
+        tmp_enc_handle.close()
+        tmp_enc_handle = None
+
+        handed_off = True
+        return commit_staged_enc(
+            tmp_enc_path,
+            stored_size,
+            enc_sha256,
+            meta_bytes,
+            storage_dir=storage_dir,
+        )
+    except BaseException:
+        if not handed_off and tmp_enc_path is not None:
+            cleanup_temp_file(tmp_enc_path, tmp_enc_handle)
+        raise
+
+
+def add_file(
+    enc_source: str | Path,
+    meta_source: str | Path,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> ServerRecord:
+    """Store an encrypted .enc blob and verbatim .meta.json under the client's fileId.
+
+    Commit order is .enc -> .meta.json -> .server.json so an interrupted or
+    failed add never appears in list_files(). On failure, temporary files and
+    any files already published by this call are rolled back.
+    """
+    enc_src = Path(enc_source)
+    meta_src = Path(meta_source)
+
+    # Read client metadata with a strict 64 KiB cap before parsing JSON.
+    meta_bytes = read_regular_file_bounded(meta_src, MAX_META_BYTES, "metadata file")
+    with open_regular_file_readonly(enc_src, "encrypted file") as src_handle:
+        return add_file_stream(src_handle, meta_bytes, storage_dir=storage_dir)
 
 
 def scan_files(
@@ -318,16 +368,14 @@ def list_files(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> list[ServerReco
     return records
 
 
-def get_file(
+def load_record_and_paths(
     file_id: str,
-    out_dir: str | Path,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
-) -> GetResult:
-    """Retrieve and verify <fileId>.enc and <fileId>.meta.json into out_dir.
+) -> tuple[ServerRecord, Path, Path]:
+    """Validate file_id, load its server record, and return (record, enc_path, meta_path).
 
-    Verifies exact byte size and SHA-256 of both .meta.json and .enc before
-    publishing either file. Never overwrites existing output files and leaves
-    no partial output on any error.
+    Distinguishes missing entries from incomplete entries (leftover files without
+    a server record) and corrupted server records.
     """
     valid_id = validate_file_id(file_id)
     paths = get_storage_paths(storage_dir)
@@ -355,6 +403,147 @@ def get_file(
         raise
 
     record = validate_server_record(record_bytes, valid_id)
+    return record, stored_enc, stored_meta
+
+
+def _read_verified_metadata_bytes(record: ServerRecord, stored_meta: Path) -> bytes:
+    """Read stored .meta.json (<= 64 KiB) and verify size, SHA-256, and v1 schema."""
+    try:
+        meta_bytes = read_regular_file_bounded(
+            stored_meta, MAX_META_BYTES, f"stored metadata for {record.file_id}"
+        )
+    except StorageError as exc:
+        if exc.code == "FILE_NOT_FOUND":
+            raise StorageError(
+                "CORRUPTED_METADATA",
+                f"Stored metadata is missing for committed file ID {record.file_id}.",
+            ) from None
+        raise
+
+    actual_meta_sha256 = hashlib.sha256(meta_bytes).hexdigest()
+    if len(meta_bytes) != record.meta_size or not hmac.compare_digest(
+        actual_meta_sha256, record.meta_sha256
+    ):
+        raise StorageError(
+            "CORRUPTED_METADATA",
+            f"Integrity check failed for metadata of file ID {record.file_id} "
+            f"(expected size {record.meta_size} / sha256 {record.meta_sha256}, "
+            f"got size {len(meta_bytes)} / sha256 {actual_meta_sha256}).",
+        )
+    validate_client_metadata(meta_bytes, expected_file_id=record.file_id)
+    return meta_bytes
+
+
+def read_verified_metadata(
+    file_id: str,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> tuple[ServerRecord, bytes]:
+    """Load the server record and return verified verbatim .meta.json bytes."""
+    record, _, stored_meta = load_record_and_paths(file_id, storage_dir)
+    return record, _read_verified_metadata_bytes(record, stored_meta)
+
+
+def open_verified_enc_file(record: ServerRecord, enc_path: Path) -> BinaryIO:
+    """Open a committed .enc file read-only before starting a streaming response.
+
+    Maps a missing committed blob to CORRUPTED_FILE so callers can return an
+    error status before sending HTTP response headers.
+    """
+    try:
+        return open_regular_file_readonly(
+            enc_path, f"stored encrypted file for {record.file_id}"
+        )
+    except StorageError as exc:
+        if exc.code == "FILE_NOT_FOUND":
+            raise StorageError(
+                "CORRUPTED_FILE",
+                f"Stored encrypted file is missing for committed file ID {record.file_id}.",
+            ) from None
+        raise
+
+
+def iter_verified_enc_chunks(
+    record: ServerRecord,
+    src_handle: BinaryIO,
+    *,
+    chunk_size: int = BUFFER_SIZE,
+    close_handle: bool = True,
+) -> Iterator[bytes]:
+    """Stream .enc chunks while hashing in one pass, holding back the final chunk.
+
+    Verifies exact stored_size and SHA-256 before yielding the last chunk so a
+    corrupted download aborts without ever delivering a complete-looking body.
+    Also aborts early if the file grows past record.stored_size.
+    """
+    buf = bytearray(chunk_size)
+    view = memoryview(buf)
+    hasher = hashlib.sha256()
+    total_bytes = 0
+
+    try:
+        bytes_read = src_handle.readinto(buf)
+        if not bytes_read:
+            if total_bytes != record.stored_size or not hmac.compare_digest(
+                hasher.hexdigest(), record.sha256
+            ):
+                raise StorageError(
+                    "CORRUPTED_FILE",
+                    f"Integrity check failed for encrypted file ID {record.file_id}.",
+                )
+            return
+
+        while True:
+            total_bytes += bytes_read
+            if total_bytes > record.stored_size:
+                raise StorageError(
+                    "CORRUPTED_FILE",
+                    f"Encrypted file ID {record.file_id} exceeds recorded size "
+                    f"{record.stored_size}.",
+                )
+            chunk_view = view[:bytes_read]
+            hasher.update(chunk_view)
+            # Copy only the current chunk so the reused buffer can be refilled
+            # safely while the ASGI server writes the yielded bytes asynchronously.
+            pending = bytes(chunk_view)
+
+            next_read = src_handle.readinto(buf)
+            if not next_read:
+                actual_sha256 = hasher.hexdigest()
+                if total_bytes != record.stored_size or not hmac.compare_digest(
+                    actual_sha256, record.sha256
+                ):
+                    raise StorageError(
+                        "CORRUPTED_FILE",
+                        f"Integrity check failed for encrypted file ID {record.file_id} "
+                        f"(expected size {record.stored_size} / sha256 {record.sha256}, "
+                        f"got size {total_bytes} / sha256 {actual_sha256}).",
+                    )
+                yield pending
+                return
+
+            yield pending
+            bytes_read = next_read
+    finally:
+        if close_handle:
+            try:
+                src_handle.close()
+            except OSError:
+                pass
+
+
+def get_file(
+    file_id: str,
+    out_dir: str | Path,
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> GetResult:
+    """Retrieve and verify <fileId>.enc and <fileId>.meta.json into out_dir.
+
+    Verifies exact byte size and SHA-256 of both .meta.json and .enc before
+    publishing either file. Never overwrites existing output files and leaves
+    no partial output on any error.
+    """
+    record, stored_enc, stored_meta = load_record_and_paths(file_id, storage_dir)
+    valid_id = record.file_id
 
     target_dir = Path(out_dir)
     if target_dir.exists() and not target_dir.is_dir():
@@ -381,29 +570,8 @@ def get_file(
 
     # Read and verify stored metadata (capped at 64 KiB). Losing or corrupting
     # the wrapped file key makes the file permanently unrecoverable.
-    try:
-        meta_bytes = read_regular_file_bounded(
-            stored_meta, MAX_META_BYTES, f"stored metadata for {valid_id}"
-        )
-    except StorageError as exc:
-        if exc.code == "FILE_NOT_FOUND":
-            raise StorageError(
-                "CORRUPTED_METADATA",
-                f"Stored metadata is missing for committed file ID {valid_id}.",
-            ) from None
-        raise
-
-    actual_meta_sha256 = hashlib.sha256(meta_bytes).hexdigest()
-    if len(meta_bytes) != record.meta_size or not hmac.compare_digest(
-        actual_meta_sha256, record.meta_sha256
-    ):
-        raise StorageError(
-            "CORRUPTED_METADATA",
-            f"Integrity check failed for metadata of file ID {valid_id} "
-            f"(expected size {record.meta_size} / sha256 {record.meta_sha256}, "
-            f"got size {len(meta_bytes)} / sha256 {actual_meta_sha256}).",
-        )
-    validate_client_metadata(meta_bytes, expected_file_id=valid_id)
+    meta_bytes = _read_verified_metadata_bytes(record, stored_meta)
+    actual_meta_sha256 = record.meta_sha256
 
     buf = bytearray(BUFFER_SIZE)
     view = memoryview(buf)
@@ -416,17 +584,7 @@ def get_file(
     published: list[Path] = []
 
     try:
-        try:
-            src_handle = open_regular_file_readonly(
-                stored_enc, f"stored encrypted file for {valid_id}"
-            )
-        except StorageError as exc:
-            if exc.code == "FILE_NOT_FOUND":
-                raise StorageError(
-                    "CORRUPTED_FILE",
-                    f"Stored encrypted file is missing for committed file ID {valid_id}.",
-                ) from None
-            raise
+        src_handle = open_verified_enc_file(record, stored_enc)
 
         with src_handle:
             tmp_enc_path, tmp_enc_handle = create_temp_file(target_dir)

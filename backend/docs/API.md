@@ -1,0 +1,253 @@
+# VaultNest Local Storage API (`backend/vaultnest_api/`)
+
+Minimal FastAPI layer over `vaultnest_storage` for storing, listing, verifying, downloading, and deleting opaque client-encrypted `.enc` and `.meta.json` pairs.
+
+**Security boundary:** The server never decrypts anything and never receives passwords, keys, or plaintext. There are no accounts, database, or web UI yet.
+
+---
+
+## 1. Requirements & Setup
+
+- **Python:** `3.11+`
+- **Dependencies:** pinned in [requirements.txt](../requirements.txt) (releases at least two weeks old as of 2026-12-25):
+  - `fastapi==0.168.0`
+  - `uvicorn==0.56.0`
+  - `python-multipart==0.0.34`
+  - `httpx==0.29.0` (used by `fastapi.testclient.TestClient` in tests)
+
+From `backend/`:
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 2. Configuration
+
+All settings are read from environment variables at startup:
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/` and `records/`). |
+| `VAULTNEST_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Maximum allowed `.enc` upload size. Enforced before writing the full body to disk. |
+| `VAULTNEST_HOST` | `127.0.0.1` | Strictly restricted to `127.0.0.1` until authentication exists. |
+| `VAULTNEST_PORT` | `8000` | TCP port (`1`–`65535`). |
+
+## 3. Running the Server
+
+From `backend/` (with `.venv` activated):
+
+```bash
+python3 -m vaultnest_api
+```
+
+With custom settings:
+
+```bash
+VAULTNEST_STORAGE_DIR=./storage \
+VAULTNEST_MAX_UPLOAD_BYTES=104857600 \
+VAULTNEST_PORT=8000 \
+python3 -m vaultnest_api
+```
+
+The server binds only to `127.0.0.1` and does **not** install custom signal handlers (Uvicorn manages process signals).
+
+---
+
+## 4. Security Model (Pre-Auth Local Mode)
+
+1. **Loopback bind only:** `ApiSettings` rejects any `VAULTNEST_HOST` other than `127.0.0.1`.
+2. **Localhost `Host` header check:** Accepts only `localhost`, `127.0.0.1`, or `[::1]` (with optional valid port). Missing, duplicate, or external `Host` headers receive `400 Bad Request`.
+3. **Exact same-origin protection for `POST` and `DELETE`:**
+   - **No CORS** (`CORSMiddleware` is not enabled).
+   - If `Origin` is present, it must match the request's **exact scheme, host, AND port** (e.g., `http://127.0.0.1:8000` rejects `http://127.0.0.1:8001`, `http://localhost:8000`, `https://127.0.0.1:8000`, `null`, and external origins with `403 Forbidden`).
+   - If `Origin` is absent and `Referer` is present, the same exact scheme/host/port check applies to `Referer`.
+   - `Sec-Fetch-Site: cross-site` is rejected with `403 Forbidden`.
+   - Non-browser clients that omit `Origin`/`Referer` (such as `curl`) are allowed.
+4. **No leaked server paths:** Every `StorageError` maps to a fixed, path-free JSON message (`{"error": {"code": "...", "message": "..."}}`). Unexpected errors return a generic `500` while logging details server-side.
+5. **Safe downloads:** All responses set `X-Content-Type-Options: nosniff`. Downloads validate the record and open the file **before** starting the streaming response, so missing files return a proper HTTP error status.
+
+---
+
+## 5. Endpoints & `curl` Examples
+
+### `POST /files` — Upload `.enc` and `.meta.json`
+
+Accepts `multipart/form-data` with exactly two fields: `enc` and `meta`.
+
+- Streams directly into `<storage_dir>/files/.<random>.tmp` (never spools to `/tmp`, written to disk **once**).
+- Computes SHA-256 and validates the 25-byte `VNST` header in the same pass.
+- Enforces `VAULTNEST_MAX_UPLOAD_BYTES` via both `Content-Length` pre-check and a live raw byte counter before writing the full body to disk.
+- Caps `meta` at `64 KiB`.
+- Removes the temp file on any error, limit violation, or client disconnect.
+
+```bash
+curl -i -X POST http://127.0.0.1:8000/files \
+  -F "enc=@/path/to/<file-id>.enc" \
+  -F "meta=@/path/to/<file-id>.meta.json"
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "fileId": "0123456789abcdef0123456789abcdef",
+  "storedSize": 4194374,
+  "sha256": "<64 lowercase hex chars>",
+  "metaSize": 392,
+  "metaSha256": "<64 lowercase hex chars>",
+  "uploadedAt": "2026-12-25T08:20:00.123456Z"
+}
+```
+
+### `GET /files` — List stored files
+
+Calls `scan_files()`, logs any skipped invalid/corrupt records server-side, and returns valid entries only:
+
+```bash
+curl -s http://127.0.0.1:8000/files
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "files": [
+    {
+      "fileId": "0123456789abcdef0123456789abcdef",
+      "storedSize": 4194374,
+      "sha256": "<64 lowercase hex chars>",
+      "metaSize": 392,
+      "metaSha256": "<64 lowercase hex chars>",
+      "uploadedAt": "2026-12-25T08:20:00.123456Z"
+    }
+  ]
+}
+```
+
+### `GET /files/{id}` — Download verified `.enc`
+
+Validates the record and opens `.enc` **before** sending response headers. Streams chunks using a reused 1 MiB buffer while computing SHA-256 and checking `storedSize` in one pass, **holding back the final chunk** until the check passes. If verification fails, the generator raises before sending the final chunk so the response aborts short of `Content-Length`.
+
+```bash
+curl -fL http://127.0.0.1:8000/files/<file-id> -o <file-id>.enc
+```
+
+### `GET /files/{id}/meta` — Download verified `.meta.json`
+
+Verifies `metaSize`, `metaSha256`, and opaque v1 schema before returning the exact stored `.meta.json` bytes:
+
+```bash
+curl -fL http://127.0.0.1:8000/files/<file-id>/meta -o <file-id>.meta.json
+```
+
+### `DELETE /files/{id}` — Delete stored or incomplete entry
+
+Deletes `.server.json`, `.meta.json`, and `.enc` (including leftover incomplete entries with no server record):
+
+```bash
+curl -i -X DELETE http://127.0.0.1:8000/files/<file-id>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "fileId": "0123456789abcdef0123456789abcdef",
+  "removedRecord": true,
+  "removedMeta": true,
+  "removedEnc": true,
+  "wasIncomplete": false
+}
+```
+
+---
+
+## 6. Error Mapping
+
+| `StorageError.code` | HTTP Status |
+| --- | --- |
+| `INVALID_FILE_ID`, `INVALID_FILE`, `INVALID_JSON`, `INVALID_METADATA`, `INVALID_HEADER`, `INVALID_CHUNK_SIZE`, `FILE_ID_MISMATCH`, `INVALID_OUTPUT_DIR` | `400 Bad Request` |
+| `FILE_NOT_FOUND` | `404 Not Found` |
+| `DUPLICATE_FILE`, `INCOMPLETE_ENTRY`, `FILE_EXISTS` | `409 Conflict` |
+| `FILE_TOO_LARGE` | `413 Payload Too Large` |
+| `CORRUPT_RECORD`, `CORRUPTED_METADATA`, `CORRUPTED_FILE`, `HARDLINK_UNSUPPORTED`, `WRITE_FAILED`, `IO_ERROR` | `500 Internal Server Error` |
+
+API-level errors:
+
+- `INVALID_HOST`, `INVALID_SCHEME`, `INVALID_REQUEST`, `INVALID_MULTIPART` → `400`
+- `CROSS_ORIGIN_FORBIDDEN` → `403`
+- `PAYLOAD_TOO_LARGE` → `413`
+- `INTERNAL_ERROR` → `500`
+
+---
+
+## 7. CPU & Memory Optimisation
+
+- **Single-write streaming upload:** `upload.py` uses `python-multipart`'s streaming `MultipartParser` directly into `<storage_dir>/files/.<random>.tmp` (no `/tmp` spooling, no second copy), coalescing network chunks into a `1 MiB` flush buffer to reduce `asyncio.to_thread()` hops.
+- **Single-pass download hashing:** `iter_verified_enc_chunks()` uses one reused `1 MiB` `bytearray`/`memoryview` buffer, hashes inline, aborts immediately if a file exceeds `storedSize`, and holds back only the single final chunk until SHA-256 passes.
+- **Pure ASGI security middleware:** Avoids `BaseHTTPMiddleware` stream wrapping overhead on uploads and downloads.
+- **Normal `def` handlers:** `GET /files`, `GET /files/{id}`, `GET /files/{id}/meta`, and `DELETE /files/{id}` run in FastAPI's threadpool. `POST /files` is `async def` solely to iterate `request.stream()`, offloading all blocking disk calls via `asyncio.to_thread()`.
+- **No busy loops, no polling, no removed safety checks.**
+
+---
+
+## 8. End-to-End Check: Upload, Download, and Decrypt With the TypeScript CLI
+
+1. **Build the TS CLI and encrypt a sample file (repo root):**
+
+   ```bash
+   npm run build
+   node dist/src/cli/index.js init
+   node dist/src/cli/index.js encrypt ./example.txt
+   # Note the printed 32-char lowercase hex <file-id>
+   ```
+
+2. **Start the API (from `backend/`):**
+
+   ```bash
+   source .venv/bin/activate
+   python3 -m vaultnest_api
+   ```
+
+3. **Upload the encrypted pair:**
+
+   ```bash
+   curl -f -X POST http://127.0.0.1:8000/files \
+     -F "enc=@/path/to/VaultNest/vault/files/<file-id>.enc" \
+     -F "meta=@/path/to/VaultNest/vault/files/<file-id>.meta.json"
+   ```
+
+4. **Download into a clean verification vault (keeping only your local `vault.json`):**
+
+   ```bash
+   mkdir -p /tmp/vn-api-verify/vault/files /tmp/vn-api-verify/restored
+   cp /path/to/VaultNest/vault/vault.json /tmp/vn-api-verify/vault/vault.json
+
+   curl -f http://127.0.0.1:8000/files/<file-id> \
+     -o /tmp/vn-api-verify/vault/files/<file-id>.enc
+   curl -f http://127.0.0.1:8000/files/<file-id>/meta \
+     -o /tmp/vn-api-verify/vault/files/<file-id>.meta.json
+   ```
+
+5. **Decrypt with the TypeScript CLI and verify identical SHA-256:**
+
+   ```bash
+   cd /tmp/vn-api-verify
+   node /path/to/VaultNest/dist/src/cli/index.js decrypt <file-id> --out ./restored
+   sha256sum /path/to/VaultNest/example.txt ./restored/example.txt
+   ```
+
+   Both SHA-256 checksums should match identically.
+
+---
+
+## 9. Running Tests
+
+From `backend/` (with `.venv` activated):
+
+```bash
+python3 -B -W error -m unittest discover -s tests -v
+```

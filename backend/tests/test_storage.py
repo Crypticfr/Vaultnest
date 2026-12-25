@@ -27,12 +27,17 @@ from vaultnest_storage import (  # noqa: E402
     MAX_META_BYTES,
     StorageError,
     add_file,
+    add_file_stream,
     atomic,
     cleanup_active_temp_files,
     delete_file,
     get_file,
     get_storage_paths,
+    iter_verified_enc_chunks,
     list_files,
+    load_record_and_paths,
+    open_verified_enc_file,
+    read_verified_metadata,
     storage,
 )
 
@@ -790,6 +795,57 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         proc = run_cli("delete", fid, "--storage-dir", str(self.storage_dir))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("incomplete entry", proc.stdout.lower())
+
+    def test_streaming_and_read_helpers_hold_back_final_chunk_on_corruption(self) -> None:
+        import io
+
+        fid = secrets.token_hex(16)
+        payload = os.urandom(1500 * 1024)  # > 1 MiB so there are 2 streamed chunks
+        enc_bytes = make_enc_container(fid, payload=payload)
+        meta_bytes = make_meta_bytes(fid, preserve_unusual_format=True)
+
+        rec = add_file_stream(io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir)
+        loaded_rec, enc_path, _ = load_record_and_paths(fid, storage_dir=self.storage_dir)
+        self.assertEqual(loaded_rec, rec)
+
+        meta_rec, verified_meta = read_verified_metadata(fid, storage_dir=self.storage_dir)
+        self.assertEqual(meta_rec, rec)
+        self.assertEqual(verified_meta, meta_bytes)
+
+        # Valid stream yields exact bytes across chunks.
+        handle = open_verified_enc_file(loaded_rec, enc_path)
+        chunks = list(iter_verified_enc_chunks(loaded_rec, handle, close_handle=True))
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(b"".join(chunks), enc_bytes)
+        self.assertTrue(handle.closed)
+
+        # Flip last byte of final chunk: first chunk may stream, final chunk MUST NOT be yielded.
+        tampered = bytearray(enc_bytes)
+        tampered[-1] ^= 0x01
+        enc_path.write_bytes(bytes(tampered))
+        yielded: list[bytes] = []
+        handle = open_verified_enc_file(loaded_rec, enc_path)
+        with self.assertRaises(StorageError) as ctx:
+            for chunk in iter_verified_enc_chunks(loaded_rec, handle, close_handle=True):
+                yielded.append(chunk)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
+        self.assertEqual(len(yielded), 1)
+        self.assertLess(sum(len(c) for c in yielded), len(enc_bytes))
+        self.assertTrue(handle.closed)
+
+        # Extra trailing byte exceeding recorded size aborts with CORRUPTED_FILE.
+        enc_path.write_bytes(enc_bytes + b"\x00")
+        handle = open_verified_enc_file(loaded_rec, enc_path)
+        with self.assertRaises(StorageError) as ctx:
+            list(iter_verified_enc_chunks(loaded_rec, handle, close_handle=True))
+        self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
+        self.assertTrue(handle.closed)
+
+        # Missing committed .enc fails at open_verified_enc_file before streaming begins.
+        enc_path.unlink()
+        with self.assertRaises(StorageError) as ctx:
+            open_verified_enc_file(loaded_rec, enc_path)
+        self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
 
 
 if __name__ == "__main__":

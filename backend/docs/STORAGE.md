@@ -1,7 +1,7 @@
 # VaultNest Python Storage Design
 
 **Scope:** Opaque server-side file storage layer (`backend/vaultnest_storage/`).  
-**Minimum Python:** `3.10` (standard library only).  
+**Minimum Python:** `3.11+` (standard library only; shared by the CLI and `backend/vaultnest_api/`).  
 **Security boundary:** Never decrypts, never accepts passwords/keys/plaintext, treats wrapped keys, encrypted filenames, and chunk payloads as opaque data.
 
 ---

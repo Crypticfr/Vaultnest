@@ -4,3 +4,4 @@ vault/
 backend/storage/
 *.tmp
 __pycache__/
+.venv/
