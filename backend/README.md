@@ -27,7 +27,7 @@ All commands default to `./storage` (i.e. `backend/storage/`, which is ignored b
 | Command | Description |
 | --- | --- |
 | `python3 -m vaultnest_storage add <enc-file> <meta-file> [--storage-dir <dir>]` | Validate non-secret headers, copy `.enc` (1 MiB streaming buffer + inline SHA-256) and verbatim `.meta.json`, and publish the server record last. Never overwrites existing or incomplete entries. |
-| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all committed entries. |
+| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all valid committed entries. Skips invalid or corrupt records, prints each on `stderr`, and exits non-zero if any were skipped. |
 | `python3 -m vaultnest_storage get <file-id> --out <dir> [--storage-dir <dir>]` | Verify `.meta.json` and `.enc` sizes and SHA-256 digests, then atomically publish both into `<dir>`. Never overwrites existing output files and leaves no partial output on failure. |
 | `python3 -m vaultnest_storage delete <file-id> [--storage-dir <dir>]` | Remove the server record, `.meta.json`, and `.enc`. Also cleans up leftover incomplete files that have no server record. |
 
@@ -70,10 +70,11 @@ python3 -m vaultnest_storage list --storage-dir /path/to/storage
 The storage module does not install signal handlers (so Uvicorn can manage signals itself) and exposes plain functions returning frozen dataclasses:
 
 ```python
-from vaultnest_storage import add_file, delete_file, get_file, list_files, StorageError
+from vaultnest_storage import add_file, delete_file, get_file, list_files, scan_files, StorageError
 
 record = add_file("path/to/id.enc", "path/to/id.meta.json", storage_dir="storage")
-records = list_files(storage_dir="storage")
+records = list_files(storage_dir="storage")        # skips invalid/corrupt records
+records, errors = scan_files(storage_dir="storage") # also returns skipped RecordError items
 result = get_file(record.file_id, "out_dir", storage_dir="storage")
 deleted = delete_file(record.file_id, storage_dir="storage")
 ```

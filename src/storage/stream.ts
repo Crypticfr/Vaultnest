@@ -172,65 +172,55 @@ export async function encryptFileToVault(
     storedBytes += containerHeader.byteLength;
 
     let bytesRead = await readUpTo(sourceHandle, readBuf, CHUNK_SIZE);
+    let chunkIndex = 0;
 
-    if (bytesRead === 0) {
-      // Empty files MUST emit 1 authenticated chunk so truncation-to-empty fails on decrypt.
-      updateChunkAad(aadBuf, 0, true);
-      const { nonce, ciphertext } = encryptChunk(readBuf.subarray(0, 0), aadBuf, fileKey);
-      writeChunkRecordHeader(recordHeaderBuf, true, ciphertext.byteLength);
+    // Empty files (bytesRead === 0) run through once as a final 0-byte chunk so
+    // truncation-to-empty still fails authentication on decrypt.
+    while (true) {
+      let isLast: boolean;
+      let hasPeekedByte = false;
+
+      if (bytesRead < CHUNK_SIZE) {
+        // Short read guarantees EOF — no extra lookahead syscall needed.
+        isLast = true;
+      } else {
+        // 1-byte lookahead ensures exact multiples of 4 MiB do NOT emit a trailing empty chunk.
+        const peekRead = await readUpTo(sourceHandle, nextFirstByte, 1);
+        isLast = peekRead === 0;
+        hasPeekedByte = peekRead === 1;
+      }
+
+      updateChunkAad(aadBuf, chunkIndex, isLast);
+      const { nonce, ciphertext } = encryptChunk(
+        readBuf.subarray(0, bytesRead),
+        aadBuf,
+        fileKey
+      );
+      writeChunkRecordHeader(recordHeaderBuf, isLast, ciphertext.byteLength);
+
+      // Sequential writes avoid allocating a combined [header+nonce+ciphertext] buffer.
       await writeAll(tmp.handle, recordHeaderBuf);
       await writeAll(tmp.handle, nonce);
       await writeAll(tmp.handle, ciphertext);
+
+      plaintextBytes += bytesRead;
       storedBytes += recordHeaderBuf.byteLength + nonce.byteLength + ciphertext.byteLength;
-      chunkCount = 1;
-    } else {
-      let chunkIndex = 0;
-      while (true) {
-        let isLast: boolean;
-        let hasPeekedByte = false;
+      chunkCount++;
 
-        if (bytesRead < CHUNK_SIZE) {
-          // Short read guarantees EOF — no extra lookahead syscall needed.
-          isLast = true;
-        } else {
-          // 1-byte lookahead ensures exact multiples of 4 MiB do NOT emit a trailing empty chunk.
-          const peekRead = await readUpTo(sourceHandle, nextFirstByte, 1);
-          isLast = peekRead === 0;
-          hasPeekedByte = peekRead === 1;
-        }
-
-        updateChunkAad(aadBuf, chunkIndex, isLast);
-        const { nonce, ciphertext } = encryptChunk(
-          readBuf.subarray(0, bytesRead),
-          aadBuf,
-          fileKey
-        );
-        writeChunkRecordHeader(recordHeaderBuf, isLast, ciphertext.byteLength);
-
-        // Sequential writes avoid allocating a combined [header+nonce+ciphertext] buffer.
-        await writeAll(tmp.handle, recordHeaderBuf);
-        await writeAll(tmp.handle, nonce);
-        await writeAll(tmp.handle, ciphertext);
-
-        plaintextBytes += bytesRead;
-        storedBytes += recordHeaderBuf.byteLength + nonce.byteLength + ciphertext.byteLength;
-        chunkCount++;
-
-        if (isLast) {
-          break;
-        }
-
-        if (hasPeekedByte) {
-          readBuf[0] = nextFirstByte[0];
-          const restRead = await readUpTo(
-            sourceHandle,
-            readBuf.subarray(1),
-            CHUNK_SIZE - 1
-          );
-          bytesRead = 1 + restRead;
-        }
-        chunkIndex++;
+      if (isLast) {
+        break;
       }
+
+      if (hasPeekedByte) {
+        readBuf[0] = nextFirstByte[0];
+        const restRead = await readUpTo(
+          sourceHandle,
+          readBuf.subarray(1),
+          CHUNK_SIZE - 1
+        );
+        bytesRead = 1 + restRead;
+      }
+      chunkIndex++;
     }
 
     await tmp.handle.sync();
@@ -345,7 +335,6 @@ export async function decryptFileFromVault(
 
     let chunkIndex = 0;
     let plaintextBytes = 0;
-    let sawLastChunk = false;
 
     while (true) {
       const recHeaderRead = await readUpTo(
@@ -398,7 +387,6 @@ export async function decryptFileFromVault(
       chunkIndex++;
 
       if (recHeader.isLast) {
-        sawLastChunk = true;
         // Reject any appended bytes or extra chunks after the authenticated final chunk.
         const extraBytes = await readUpTo(blobHandle, trailingProbe, 1);
         if (extraBytes > 0) {
@@ -409,10 +397,6 @@ export async function decryptFileFromVault(
         }
         break;
       }
-    }
-
-    if (!sawLastChunk) {
-      throw new VaultCryptoError("MISSING_FINAL_CHUNK", "Missing final authenticated chunk.");
     }
 
     await tmp.handle.sync();

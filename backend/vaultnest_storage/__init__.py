@@ -5,12 +5,14 @@ from .storage import (
     DEFAULT_STORAGE_DIR,
     DeleteResult,
     GetResult,
+    RecordError,
     StoragePaths,
     add_file,
     delete_file,
     get_file,
     get_storage_paths,
     list_files,
+    scan_files,
 )
 from .validation import (
     CHUNK_SIZE,
@@ -32,6 +34,7 @@ __all__ = [
     "FORMAT_VERSION",
     "GetResult",
     "MAX_META_BYTES",
+    "RecordError",
     "ServerRecord",
     "StorageError",
     "StoragePaths",
@@ -41,5 +44,6 @@ __all__ = [
     "get_file",
     "get_storage_paths",
     "list_files",
+    "scan_files",
     "validate_file_id",
 ]

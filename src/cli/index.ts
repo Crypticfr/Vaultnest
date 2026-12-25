@@ -24,7 +24,6 @@ import {
   rewrapVaultForRecovery,
   unlockMasterKeyWithPassword,
   unlockMasterKeyWithRecoveryKey,
-  validateNewPassword,
   zeroize,
 } from "../crypto/index.js";
 import {
@@ -95,8 +94,6 @@ async function cmdInit(args: string[]): Promise<void> {
   }
 
   const password = await promptNewPassword("Set vault password (min 12 chars): ");
-  validateNewPassword(password);
-
   const { vault, recoveryKeyFormatted } = initializeVaultRecord(password);
 
   // Confirm the user saved the recovery key BEFORE writing vault.json.
@@ -135,11 +132,9 @@ async function cmdDecrypt(args: string[]): Promise<void> {
   const fileId = args[0];
   let outDir = process.cwd();
 
-  if (args.length === 1) {
-    // Default to current directory.
-  } else if (args.length === 3 && args[1] === "--out") {
+  if (args.length === 3 && args[1] === "--out") {
     outDir = path.resolve(args[2]);
-  } else {
+  } else if (args.length !== 1) {
     throw new Error("Invalid arguments.\nUsage: vaultnest decrypt <file-id> [--out <dir>]");
   }
 
@@ -201,8 +196,6 @@ async function cmdChangePassword(args: string[]): Promise<void> {
   try {
     masterKey = unlockMasterKeyWithPassword(vault, currentPassword);
     const newPassword = await promptNewPassword("New vault password (min 12 chars): ");
-    validateNewPassword(newPassword);
-
     const updatedVault = rewrapVaultForPasswordChange(vault, masterKey, newPassword);
     // Replaces existing vault.json atomically via rename().
     await replaceVaultRecord(vaultPaths, updatedVault);
@@ -225,8 +218,6 @@ async function cmdRecover(args: string[]): Promise<void> {
   try {
     masterKey = unlockMasterKeyWithRecoveryKey(vault, oldRecoveryKey);
     const newPassword = await promptNewPassword("New vault password (min 12 chars): ");
-    validateNewPassword(newPassword);
-
     const { vault: updatedVault, recoveryKeyFormatted } = rewrapVaultForRecovery(
       vault,
       masterKey,

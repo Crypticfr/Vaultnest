@@ -35,9 +35,11 @@ class StorageError(Exception):
         self.message = message
 
 
-# Thread-safe registry so callers running sync storage functions in a worker
-# threadpool (e.g., FastAPI) can safely register/clean up active temp files.
-_active_temp_files_lock = threading.Lock()
+# Thread-safe, re-entrant registry: callers running sync storage functions in a
+# worker threadpool (e.g., FastAPI) need thread safety, and a CLI signal handler
+# calling cleanup_active_temp_files() can interrupt the same thread while it
+# already holds this lock inside register/unregister. A plain Lock would deadlock.
+_active_temp_files_lock = threading.RLock()
 _active_temp_files: set[Path] = set()
 
 

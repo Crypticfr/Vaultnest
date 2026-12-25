@@ -19,7 +19,7 @@ from .storage import (
     add_file,
     delete_file,
     get_file,
-    list_files,
+    scan_files,
 )
 
 
@@ -35,16 +35,21 @@ def _install_signal_handlers() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
 
 
+def _add_storage_dir_arg(parser: argparse.ArgumentParser, *, is_root: bool = False) -> None:
+    """Define --storage-dir once so it works before or after the subcommand."""
+    parser.add_argument(
+        "--storage-dir",
+        default=str(DEFAULT_STORAGE_DIR) if is_root else argparse.SUPPRESS,
+        help=f"Storage root directory (default: ./{DEFAULT_STORAGE_DIR})",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vaultnest-storage",
         description="VaultNest opaque encrypted-file storage CLI (no decryption).",
     )
-    parser.add_argument(
-        "--storage-dir",
-        default=str(DEFAULT_STORAGE_DIR),
-        help=f"Storage root directory (default: ./{DEFAULT_STORAGE_DIR})",
-    )
+    _add_storage_dir_arg(parser, is_root=True)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -54,21 +59,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_parser.add_argument("enc_file", metavar="enc-file", help="Path to the .enc file.")
     add_parser.add_argument("meta_file", metavar="meta-file", help="Path to the .meta.json file.")
-    add_parser.add_argument(
-        "--storage-dir",
-        default=argparse.SUPPRESS,
-        help=f"Storage root directory (default: ./{DEFAULT_STORAGE_DIR})",
-    )
+    _add_storage_dir_arg(add_parser)
 
     list_parser = subparsers.add_parser(
         "list",
         help="List stored file IDs, stored sizes, and upload times.",
     )
-    list_parser.add_argument(
-        "--storage-dir",
-        default=argparse.SUPPRESS,
-        help=f"Storage root directory (default: ./{DEFAULT_STORAGE_DIR})",
-    )
+    _add_storage_dir_arg(list_parser)
 
     get_parser = subparsers.add_parser(
         "get",
@@ -76,22 +73,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     get_parser.add_argument("file_id", metavar="file-id", help="32-char lowercase hex file ID.")
     get_parser.add_argument("--out", required=True, help="Output directory.")
-    get_parser.add_argument(
-        "--storage-dir",
-        default=argparse.SUPPRESS,
-        help=f"Storage root directory (default: ./{DEFAULT_STORAGE_DIR})",
-    )
+    _add_storage_dir_arg(get_parser)
 
     delete_parser = subparsers.add_parser(
         "delete",
         help="Delete a stored file (or clean up leftover incomplete files).",
     )
     delete_parser.add_argument("file_id", metavar="file-id", help="32-char lowercase hex file ID.")
-    delete_parser.add_argument(
-        "--storage-dir",
-        default=argparse.SUPPRESS,
-        help=f"Storage root directory (default: ./{DEFAULT_STORAGE_DIR})",
-    )
+    _add_storage_dir_arg(delete_parser)
 
     return parser
 
@@ -113,14 +102,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "list":
-            records = list_files(storage_dir=args.storage_dir)
-            if not records:
+            records, errors = scan_files(storage_dir=args.storage_dir)
+            if records:
+                print(f"{'FILE ID':<32}  {'SIZE (BYTES)':>12}  UPLOADED AT")
+                for rec in records:
+                    print(f"{rec.file_id:<32}  {rec.stored_size:>12}  {rec.uploaded_at}")
+            elif not errors:
                 print("No stored files.")
-                return 0
-            print(f"{'FILE ID':<32}  {'SIZE (BYTES)':>12}  UPLOADED AT")
-            for rec in records:
-                print(f"{rec.file_id:<32}  {rec.stored_size:>12}  {rec.uploaded_at}")
-            return 0
+            for err in errors:
+                print(
+                    f"Error [{err.code}] {err.name}: {err.message}",
+                    file=sys.stderr,
+                )
+            return 1 if errors else 0
 
         if args.command == "get":
             result = get_file(args.file_id, args.out, storage_dir=args.storage_dir)

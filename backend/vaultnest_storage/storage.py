@@ -83,6 +83,15 @@ class DeleteResult:
         return (not self.removed_record) and (self.removed_meta or self.removed_enc)
 
 
+@dataclass(frozen=True)
+class RecordError:
+    """Details for an invalid or unreadable entry skipped while scanning records/."""
+
+    name: str
+    code: str
+    message: str
+
+
 def get_storage_paths(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> StoragePaths:
     """Resolve storage subdirectories under storage_dir."""
     root = Path(storage_dir)
@@ -254,7 +263,10 @@ def add_file(
         published.append(dest_record)
 
         return record
-    except Exception:
+    except BaseException:
+        # Catch BaseException (not just Exception) so SystemExit raised by CLI
+        # signal handlers and KeyboardInterrupt still clean up and roll back
+        # already-published files before propagating.
         if tmp_enc_path is not None:
             cleanup_temp_file(tmp_enc_path, tmp_enc_handle)
         if published:
@@ -262,28 +274,47 @@ def add_file(
         raise
 
 
-def list_files(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> list[ServerRecord]:
-    """Return all committed server records sorted by upload time then file ID.
+def scan_files(
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+) -> tuple[list[ServerRecord], list[RecordError]]:
+    """Scan records/ returning (valid_records, errors) without letting one bad entry abort.
 
     Only records/*.server.json are scanned, so interrupted adds, leftover files
-    without a server record, and stale .tmp files never appear in the listing.
+    without a server record, and stale .tmp files never appear in either list.
     """
     paths = get_storage_paths(storage_dir)
     if not paths.records_dir.exists():
-        return []
+        return [], []
 
     records: list[ServerRecord] = []
+    errors: list[RecordError] = []
     with os.scandir(paths.records_dir) as entries:
         for entry in entries:
             if not entry.name.endswith(RECORD_SUFFIX):
                 continue
-            file_id = validate_file_id(entry.name[: -len(RECORD_SUFFIX)])
-            raw_bytes = read_regular_file_bounded(
-                Path(entry.path), MAX_SERVER_RECORD_BYTES, f"server record {entry.name}"
-            )
-            records.append(validate_server_record(raw_bytes, file_id))
+            try:
+                file_id = validate_file_id(entry.name[: -len(RECORD_SUFFIX)])
+                raw_bytes = read_regular_file_bounded(
+                    Path(entry.path), MAX_SERVER_RECORD_BYTES, f"server record {entry.name}"
+                )
+                records.append(validate_server_record(raw_bytes, file_id))
+            except StorageError as exc:
+                errors.append(RecordError(name=entry.name, code=exc.code, message=exc.message))
+            except OSError as exc:
+                errors.append(RecordError(name=entry.name, code="IO_ERROR", message=str(exc)))
 
     records.sort(key=lambda rec: (rec.uploaded_at, rec.file_id))
+    errors.sort(key=lambda err: err.name)
+    return records, errors
+
+
+def list_files(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> list[ServerRecord]:
+    """Return all valid committed server records sorted by upload time then file ID.
+
+    Invalid or corrupt entries in records/ are skipped so one bad file cannot
+    break the listing. Call scan_files() to also inspect skipped entries.
+    """
+    records, _ = scan_files(storage_dir)
     return records
 
 
@@ -448,7 +479,9 @@ def get_file(
             meta_size=len(meta_bytes),
             meta_sha256=actual_meta_sha256,
         )
-    except Exception:
+    except BaseException:
+        # Catch BaseException so SystemExit from CLI signal handlers and
+        # KeyboardInterrupt still remove temp files and roll back outputs.
         if tmp_enc_path is not None:
             cleanup_temp_file(tmp_enc_path, tmp_enc_handle)
         if tmp_meta_path is not None:

@@ -81,8 +81,9 @@ Files are published in strict order:
 3. `records/<fileId>.server.json` (commit point)
 
 - Each directory is `fsync`ed after publishing so directory entry changes survive sudden power loss on POSIX filesystems.
-- If any step fails, any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync`.
+- If any step fails (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync`.
 - Because `records/<fileId>.server.json` is written last, an interrupted or failed `add` never appears in `list`.
+- `list_files()` scans only `records/*.server.json`, skips invalid or corrupt entries (such as `junk.server.json` or malformed JSON) so one bad file cannot break the whole listing, and returns valid records. `scan_files()` returns `(records, errors)` so callers such as the CLI can report each skipped entry on `stderr` and exit non-zero.
 
 ### Incomplete entries (leftover files without a server record)
 If the process is killed with `SIGKILL` or power is lost between publishing `.enc`/`.meta.json` and committing `.server.json`, leftover files remain in `files/` without a record in `records/`:
@@ -98,14 +99,14 @@ If the process is killed with `SIGKILL` or power is lost between publishing `.en
 4. Streams stored `.enc` to a temp file in `--out` using a reused 1 MiB buffer, computing SHA-256 and exact byte count in one pass.
 5. Fails with `CORRUPTED_FILE` if size or SHA-256 mismatches (removing the temp file).
 6. Stages `.meta.json` into a temp file in `--out`, then publishes `.enc` and `.meta.json` with `os.link()` + `unlink()`, followed by a single `fsync_dir(out_dir)`.
-7. On any error, all temp files and any file published by this call are removed so `--out` contains no partial output.
+7. On any error (including `SystemExit` from CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), all temp files and any file published by this call are removed so `--out` contains no partial output.
 
 ### Clean deletion order on `delete`
 Removes in reverse commit order: `records/<fileId>.server.json` (with `fsync_dir(records/)`), then `files/<fileId>.meta.json`, then `files/<fileId>.enc` (with `fsync_dir(files/)`). Deleting the record first guarantees the entry disappears from `list` immediately even if interrupted midway.
 
 ### Signal handling (library vs CLI)
-- `vaultnest_storage.atomic` maintains a thread-safe registry of active temp files and exposes `cleanup_active_temp_files()`, **without** installing signal handlers. This keeps the library safe to import inside FastAPI / Uvicorn (which manage signals themselves).
-- `vaultnest_storage.cli` installs `SIGINT` (`130`) and `SIGTERM` (`143`) handlers that call `cleanup_active_temp_files()` before exiting.
+- `vaultnest_storage.atomic` maintains a thread-safe registry of active temp files protected by `threading.RLock()` (so a signal handler interrupting the same thread while it already holds the lock cannot deadlock) and exposes `cleanup_active_temp_files()`, **without** installing signal handlers. This keeps the library safe to import inside FastAPI / Uvicorn (which manage signals themselves).
+- `vaultnest_storage.cli` installs `SIGINT` (`130`) and `SIGTERM` (`143`) handlers that call `cleanup_active_temp_files()` and raise `SystemExit` (`add_file` and `get_file` catch `BaseException` to clean up and roll back already-published files before re-raising).
 - `SIGKILL`, hard kernel crashes, and power loss cannot be intercepted in user space and may leave stale `.<random>.tmp` files behind (which contain no plaintext and are ignored by `list`).
 
 ---

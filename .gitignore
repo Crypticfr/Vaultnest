@@ -3,3 +3,4 @@ dist/
 vault/
 backend/storage/
 *.tmp
+__pycache__/

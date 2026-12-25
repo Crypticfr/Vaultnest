@@ -471,12 +471,40 @@ class VaultNestStorageTests(unittest.TestCase):
         record_path.write_bytes(b"{corrupt")
 
         with self.assertRaises(StorageError) as ctx:
-            list_files(storage_dir=self.storage_dir)
-        self.assertEqual(ctx.exception.code, "INVALID_JSON")
-
-        with self.assertRaises(StorageError) as ctx:
             get_file(fid, self.out_dir, storage_dir=self.storage_dir)
         self.assertEqual(ctx.exception.code, "INVALID_JSON")
+
+        # list_files must skip the corrupt entry rather than failing the whole listing.
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+    def test_list_skips_bad_records_and_cli_reports_them_nonzero(self) -> None:
+        valid_fid, enc_src, meta_src, _, _ = self._write_pair()
+        valid_rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+
+        paths = get_storage_paths(self.storage_dir)
+        bad_name = "junk.server.json"
+        (paths.records_dir / bad_name).write_bytes(b"not a record")
+
+        corrupt_fid = secrets.token_hex(16)
+        corrupt_name = f"{corrupt_fid}.server.json"
+        (paths.records_dir / corrupt_name).write_bytes(b"{corrupt")
+
+        listed = list_files(storage_dir=self.storage_dir)
+        self.assertEqual(listed, [valid_rec])
+
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run(
+            [sys.executable, "-m", "vaultnest_storage", "list", "--storage-dir", str(self.storage_dir)],
+            cwd=BACKEND_DIR,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(valid_fid, proc.stdout)
+        self.assertIn(bad_name, proc.stderr)
+        self.assertIn(corrupt_name, proc.stderr)
 
     # --- Point 4: 64 KiB cap on .meta.json ---
 
@@ -592,6 +620,80 @@ class VaultNestStorageTests(unittest.TestCase):
                 get_file(fid, self.out_dir, storage_dir=self.storage_dir)
 
         self._assert_dir_empty(self.out_dir)
+
+    def test_system_exit_after_enc_publish_rolls_back_add_and_get(self) -> None:
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        paths = get_storage_paths(self.storage_dir)
+
+        def interrupt_add_meta(dest_path: Path, data: bytes, *, sync_dir: bool = True) -> None:
+            # Verify .enc was actually published before the simulated signal SystemExit.
+            self.assertTrue((paths.files_dir / f"{fid}.enc").exists())
+            raise SystemExit(130)
+
+        with mock.patch.object(storage, "write_new_bytes_atomic", side_effect=interrupt_add_meta):
+            with self.assertRaises(SystemExit) as ctx:
+                add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, 130)
+        self._assert_dir_empty(paths.files_dir)
+        self._assert_dir_empty(paths.records_dir)
+        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+
+        # Re-add cleanly and verify get_file also rolls back on SystemExit after .enc publish.
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        real_publish = atomic.publish_new_file_no_overwrite
+
+        def interrupt_get_meta(tmp_path: Path, dest_path: Path, *, sync_dir: bool = True) -> None:
+            if str(dest_path).endswith(".meta.json"):
+                self.assertTrue((self.out_dir / f"{fid}.enc").exists())
+                raise SystemExit(143)
+            real_publish(tmp_path, dest_path, sync_dir=sync_dir)
+
+        with mock.patch.object(
+            storage, "publish_new_file_no_overwrite", side_effect=interrupt_get_meta
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                get_file(fid, self.out_dir, storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, 143)
+        self._assert_dir_empty(self.out_dir)
+
+    def test_cleanup_active_temp_files_reentrant_under_signal_no_deadlock(self) -> None:
+        # Run in a child subprocess with a short timeout so a Lock deadlock fails
+        # cleanly instead of hanging the unittest runner.
+        script = f"""
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, {str(BACKEND_DIR)!r})
+from vaultnest_storage import atomic
+
+tmp_dir = Path({str(self.root)!r})
+tmp_path, handle = atomic.create_temp_file(tmp_dir)
+handle.close()
+
+def handler(_signum, _frame):
+    atomic.cleanup_active_temp_files()
+
+signal.signal(signal.SIGUSR1, handler)
+with atomic._active_temp_files_lock:
+    os.kill(os.getpid(), signal.SIGUSR1)
+
+assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
+"""
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail(
+                "cleanup_active_temp_files() deadlocked when called from a signal "
+                "handler while _active_temp_files_lock was already held"
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_stale_tmp_files_ignored_by_list_and_active_cleanup_works(self) -> None:
         paths = get_storage_paths(self.storage_dir)

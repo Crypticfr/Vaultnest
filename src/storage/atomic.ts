@@ -50,16 +50,14 @@ export function installTempFileSignalHandlers(): void {
   if (signalHandlersInstalled) return;
   signalHandlersInstalled = true;
 
-  const handleSignal = (signal: NodeJS.Signals, exitCode: number): void => {
+  const handleSignal = (exitCode: number): void => {
     cleanupActiveTempFilesSync();
-    process.exitCode = exitCode;
-    // Re-raise or exit immediately so the process does not continue writing after cleanup.
+    // Exit immediately so the process does not continue writing after cleanup.
     process.exit(exitCode);
-    void signal;
   };
 
-  process.on("SIGINT", () => handleSignal("SIGINT", 130));
-  process.on("SIGTERM", () => handleSignal("SIGTERM", 143));
+  process.on("SIGINT", () => handleSignal(130));
+  process.on("SIGTERM", () => handleSignal(143));
 }
 
 export function registerTempFile(tmpPath: string): void {
@@ -102,11 +100,8 @@ export async function cleanupTempFile(tmpPath: string, handle?: FileHandle): Pro
   }
   try {
     await unlink(tmpPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") {
-      // Best-effort cleanup; avoid masking the primary error.
-    }
+  } catch {
+    // Best-effort cleanup (including ENOENT); avoid masking the primary error.
   } finally {
     unregisterTempFile(tmpPath);
   }
