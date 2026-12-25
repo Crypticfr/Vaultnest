@@ -92,7 +92,7 @@ The TypeScript CLI (`dist/src/cli/index.js`) always reads from `./vault` relativ
    ```bash
    npm run build
    node dist/src/cli/index.js init
-   node dist/src/cli/index.js encrypt ./sample.pdf
+   node dist/src/cli/index.js encrypt ./example.txt
    # Note the printed 32-char lowercase hex <file-id>
    ```
 
@@ -124,7 +124,7 @@ The TypeScript CLI (`dist/src/cli/index.js`) always reads from `./vault` relativ
    cd /tmp/vn-verify
    node /path/to/VaultNest/dist/src/cli/index.js decrypt <file-id> --out ./restored
 
-   sha256sum /path/to/VaultNest/sample.pdf ./restored/sample.pdf
+   sha256sum /path/to/VaultNest/example.txt ./restored/example.txt
    ```
 
    Both SHA-256 checksums should match identically.

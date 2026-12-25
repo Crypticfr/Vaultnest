@@ -66,7 +66,7 @@ All vault data is stored under `./vault` using random 32-character hex file IDs.
 
 2. **Create a sample file and encrypt it**
    ```bash
-   node dist/src/cli/index.js encrypt ./sample.pdf
+   node dist/src/cli/index.js encrypt ./example.txt
    ```
    Save the printed 32-character `File ID`. Notice `./vault/files/` contains only `<fileId>.enc` and `<fileId>.meta.json` — no original filename.
 
@@ -88,10 +88,10 @@ All vault data is stored under `./vault` using random 32-character hex file IDs.
    ```
    On PowerShell, compare SHA-256 hashes:
    ```powershell
-   Get-FileHash ./sample.pdf -Algorithm SHA256
-   Get-FileHash ./restored/sample.pdf -Algorithm SHA256
+   Get-FileHash ./example.txt -Algorithm SHA256
+   Get-FileHash ./restored/example.txt -Algorithm SHA256
    ```
-   Try running the same `decrypt` command again — it refuses to overwrite `./restored/sample.pdf`.
+   Try running the same `decrypt` command again — it refuses to overwrite `./restored/example.txt`.
 
 6. **Test password change**
    ```bash
