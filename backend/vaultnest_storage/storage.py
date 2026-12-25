@@ -6,11 +6,14 @@ Requires Python 3.10+.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +49,9 @@ DEFAULT_STORAGE_DIR = Path("storage")
 RECORD_SUFFIX = ".server.json"
 META_SUFFIX = ".meta.json"
 ENC_SUFFIX = ".enc"
+# Fixed 256-bucket lock pool (00.lock..ff.lock) avoids both unbounded lock-file
+# pile-up and the POSIX unlink/inode race of per-ID removable lock files.
+LOCK_BUCKET_COUNT = 256
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,7 @@ class StoragePaths:
     root_dir: Path
     files_dir: Path
     records_dir: Path
+    locks_dir: Path
 
 
 @dataclass(frozen=True)
@@ -101,14 +108,53 @@ def get_storage_paths(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> StorageP
         root_dir=root,
         files_dir=root / "files",
         records_dir=root / "records",
+        locks_dir=root / ".locks",
     )
 
 
 def ensure_storage_dirs(paths: StoragePaths) -> None:
-    """Create storage root, files/, and records/ with owner-only permissions (0700)."""
+    """Create storage root, files/, records/, and .locks/ with owner-only permissions (0700)."""
     paths.root_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     paths.files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     paths.records_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    paths.locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+@contextmanager
+def file_id_lock(paths: StoragePaths, file_id: str) -> Iterator[None]:
+    """Acquire an exclusive cross-process, thread-safe flock for file_id's bucket.
+
+    Uses fcntl.flock() on a freshly opened fd rather than lockf() so closing
+    one thread's fd never drops another thread's lock inside the same process.
+    Lock files are NEVER unlinked, eliminating the POSIX unlink/inode race while
+    capping disk usage at 256 zero-byte files. Blocks inside the kernel with no
+    busy-waiting or polling.
+    """
+    valid_id = validate_file_id(file_id)
+    paths.locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = paths.locks_dir / f"{valid_id[:2]}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StorageError(
+                "INVALID_FILE",
+                f"Lock file must not be a symlink: {lock_path}",
+            ) from None
+        raise StorageError("IO_ERROR", f"Cannot open lock file: {exc}") from exc
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
 
 
 def _enc_path(paths: StoragePaths, file_id: str) -> Path:
@@ -189,55 +235,63 @@ def commit_staged_enc(
     published: list[Path] = []
     enc_handed_off = False
     try:
-        # Fast-fail UX check; atomic no-overwrite safety comes from os.link().
-        _raise_existing_entry_error(paths, file_id)
-
-        try:
-            publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
-        except StorageError as exc:
-            if exc.code == "FILE_EXISTS":
+        # Hold the per-file-ID bucket lock across duplicate re-check, publish,
+        # and any rollback so a concurrent delete cannot interleave mid-commit.
+        with file_id_lock(paths, file_id):
+            try:
                 _raise_existing_entry_error(paths, file_id)
-            raise
-        enc_handed_off = True
-        published.append(dest_enc)
 
-        # Write the client's exact .meta.json bytes (never re-serialized) so
-        # formatting, key order, and opaque fields remain bit-for-bit intact.
-        try:
-            write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=True)
-        except StorageError as exc:
-            if exc.code == "FILE_EXISTS":
-                _raise_existing_entry_error(paths, file_id)
-            raise
-        published.append(dest_meta)
+                try:
+                    publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
+                except StorageError as exc:
+                    if exc.code == "FILE_EXISTS":
+                        _raise_existing_entry_error(paths, file_id)
+                    raise
+                enc_handed_off = True
+                published.append(dest_enc)
 
-        record = ServerRecord(
-            file_id=file_id,
-            stored_size=stored_size,
-            sha256=enc_sha256,
-            meta_size=meta_size,
-            meta_sha256=meta_sha256,
-            uploaded_at=_utc_now_iso(),
-        )
-        record_bytes = (json.dumps(record.to_dict(), indent=2) + "\n").encode("utf-8")
+                # Write the client's exact .meta.json bytes (never re-serialized) so
+                # formatting, key order, and opaque fields remain bit-for-bit intact.
+                try:
+                    write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=True)
+                except StorageError as exc:
+                    if exc.code == "FILE_EXISTS":
+                        _raise_existing_entry_error(paths, file_id)
+                    raise
+                published.append(dest_meta)
 
-        # Publish the server record LAST so list_files() only sees fully stored files.
-        try:
-            write_new_bytes_atomic(dest_record, record_bytes, sync_dir=True)
-        except StorageError as exc:
-            if exc.code == "FILE_EXISTS":
-                _raise_existing_entry_error(paths, file_id)
-            raise
-        published.append(dest_record)
+                record = ServerRecord(
+                    file_id=file_id,
+                    stored_size=stored_size,
+                    sha256=enc_sha256,
+                    meta_size=meta_size,
+                    meta_sha256=meta_sha256,
+                    uploaded_at=_utc_now_iso(),
+                )
+                record_bytes = (json.dumps(record.to_dict(), indent=2) + "\n").encode("utf-8")
 
-        return record
+                # Publish the server record LAST so list_files() only sees fully stored files.
+                try:
+                    write_new_bytes_atomic(dest_record, record_bytes, sync_dir=True)
+                except StorageError as exc:
+                    if exc.code == "FILE_EXISTS":
+                        _raise_existing_entry_error(paths, file_id)
+                    raise
+                published.append(dest_record)
+
+                return record
+            except BaseException:
+                # Keep the lock held through cleanup and rollback so no concurrent
+                # add/delete can observe half-rolled-back files.
+                if not enc_handed_off:
+                    cleanup_temp_file(tmp_enc_path)
+                if published:
+                    _rollback_published(published)
+                raise
     except BaseException:
-        # Catch BaseException so SystemExit raised by CLI signal handlers and
-        # KeyboardInterrupt still clean up temp files and roll back published files.
+        # Handles errors before entering the lock (e.g., lock open failure).
         if not enc_handed_off:
             cleanup_temp_file(tmp_enc_path)
-        if published:
-            _rollback_published(published)
         raise
 
 
@@ -479,20 +533,29 @@ def iter_verified_enc_chunks(
     view = memoryview(buf)
     hasher = hashlib.sha256()
     total_bytes = 0
+    pending: bytes | None = None
 
     try:
-        bytes_read = src_handle.readinto(buf)
-        if not bytes_read:
-            if total_bytes != record.stored_size or not hmac.compare_digest(
-                hasher.hexdigest(), record.sha256
-            ):
-                raise StorageError(
-                    "CORRUPTED_FILE",
-                    f"Integrity check failed for encrypted file ID {record.file_id}.",
-                )
-            return
-
         while True:
+            bytes_read = src_handle.readinto(buf)
+            if not bytes_read:
+                actual_sha256 = hasher.hexdigest()
+                if total_bytes != record.stored_size or not hmac.compare_digest(
+                    actual_sha256, record.sha256
+                ):
+                    raise StorageError(
+                        "CORRUPTED_FILE",
+                        f"Integrity check failed for encrypted file ID {record.file_id} "
+                        f"(expected size {record.stored_size} / sha256 {record.sha256}, "
+                        f"got size {total_bytes} / sha256 {actual_sha256}).",
+                    )
+                if pending is not None:
+                    yield pending
+                return
+
+            if pending is not None:
+                yield pending
+
             total_bytes += bytes_read
             if total_bytes > record.stored_size:
                 raise StorageError(
@@ -505,24 +568,6 @@ def iter_verified_enc_chunks(
             # Copy only the current chunk so the reused buffer can be refilled
             # safely while the ASGI server writes the yielded bytes asynchronously.
             pending = bytes(chunk_view)
-
-            next_read = src_handle.readinto(buf)
-            if not next_read:
-                actual_sha256 = hasher.hexdigest()
-                if total_bytes != record.stored_size or not hmac.compare_digest(
-                    actual_sha256, record.sha256
-                ):
-                    raise StorageError(
-                        "CORRUPTED_FILE",
-                        f"Integrity check failed for encrypted file ID {record.file_id} "
-                        f"(expected size {record.stored_size} / sha256 {record.sha256}, "
-                        f"got size {total_bytes} / sha256 {actual_sha256}).",
-                    )
-                yield pending
-                return
-
-            yield pending
-            bytes_read = next_read
     finally:
         if close_handle:
             try:
@@ -666,11 +711,22 @@ def delete_file(
     meta_file = _meta_path(paths, valid_id)
     enc_file = _enc_path(paths, valid_id)
 
-    removed_record = unlink_if_exists(record_file, sync_dir=True)
-    removed_meta = unlink_if_exists(meta_file, sync_dir=False)
-    removed_enc = unlink_if_exists(enc_file, sync_dir=False)
-    if removed_meta or removed_enc:
-        fsync_dir(paths.files_dir)
+    # Avoid creating .locks/ when deleting a non-existent ID on an uninitialized dir;
+    # if any file exists (including legacy dirs without .locks/), file_id_lock creates it.
+    if not paths.locks_dir.exists() and not (
+        record_file.exists() or meta_file.exists() or enc_file.exists()
+    ):
+        raise StorageError(
+            "FILE_NOT_FOUND",
+            f"No stored or incomplete entry found for file ID {valid_id}.",
+        )
+
+    with file_id_lock(paths, valid_id):
+        removed_record = unlink_if_exists(record_file, sync_dir=True)
+        removed_meta = unlink_if_exists(meta_file, sync_dir=False)
+        removed_enc = unlink_if_exists(enc_file, sync_dir=False)
+        if removed_meta or removed_enc:
+            fsync_dir(paths.files_dir)
 
     if not (removed_record or removed_meta or removed_enc):
         raise StorageError(

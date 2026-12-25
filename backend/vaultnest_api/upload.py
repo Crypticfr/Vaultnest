@@ -27,7 +27,6 @@ from vaultnest_storage import (
     CONTAINER_HEADER_BYTES,
     MAX_META_BYTES,
     ServerRecord,
-    StorageError,
     commit_staged_enc,
     get_storage_paths,
 )
@@ -78,10 +77,6 @@ def _check_content_length_header(request: Request, max_raw_bytes: int) -> None:
         raise ApiError(413, "PAYLOAD_TOO_LARGE", "Upload exceeds maximum allowed size.")
 
 
-def _write_sync(handle: BinaryIO, data: bytes) -> None:
-    write_all(handle, data)
-
-
 def _sync_and_close(handle: BinaryIO) -> None:
     handle.flush()
     os.fsync(handle.fileno())
@@ -121,6 +116,7 @@ async def handle_streaming_upload(
 
     # Coalesce small network chunks into a single flush buffer to minimise thread hops.
     enc_flush_buf = bytearray()
+    multipart_finished = False
     tmp_enc_path: Path | None = None
     tmp_enc_handle: BinaryIO | None = None
     handed_off = False
@@ -238,6 +234,10 @@ async def handle_streaming_upload(
             enc_done = True
         current_field = None
 
+    def _on_end() -> None:
+        nonlocal multipart_finished
+        multipart_finished = True
+
     parser = MultipartParser(
         boundary,
         callbacks={
@@ -248,11 +248,12 @@ async def handle_streaming_upload(
             "on_headers_finished": _on_headers_finished,
             "on_part_data": _on_part_data,
             "on_part_end": _on_part_end,
+            "on_end": _on_end,
         },
     )
 
     async def _flush_enc_buffer() -> None:
-        nonlocal tmp_enc_path, tmp_enc_handle
+        nonlocal enc_flush_buf, tmp_enc_path, tmp_enc_handle
         if not enc_flush_buf:
             return
         if tmp_enc_path is None:
@@ -260,10 +261,12 @@ async def handle_streaming_upload(
             tmp_enc_path, tmp_enc_handle = await asyncio.to_thread(
                 create_temp_file, paths.files_dir
             )
-        payload = bytes(enc_flush_buf)
-        enc_flush_buf.clear()
+        # Swap buffers instead of copying with bytes(): the worker thread owns
+        # payload exclusively, so even task cancellation cannot cause a data race.
+        payload = enc_flush_buf
+        enc_flush_buf = bytearray()
         assert tmp_enc_handle is not None
-        await asyncio.to_thread(_write_sync, tmp_enc_handle, payload)
+        await asyncio.to_thread(write_all, tmp_enc_handle, payload)
 
     try:
         async for raw_chunk in request.stream():
@@ -289,6 +292,13 @@ async def handle_streaming_upload(
         parser.finalize()
         await _flush_enc_buffer()
 
+        if not multipart_finished:
+            raise ApiError(
+                400,
+                "INVALID_MULTIPART",
+                "Incomplete or truncated multipart upload body.",
+            )
+
         if not seen_enc or not seen_meta or meta_bytes is None or file_id is None:
             raise ApiError(
                 400,
@@ -298,13 +308,8 @@ async def handle_streaming_upload(
 
         validate_container_header(header_prefix, file_id)
 
-        if tmp_enc_path is None or tmp_enc_handle is None:
-            raise ApiError(
-                400,
-                "INVALID_HEADER",
-                "Encrypted file is empty or missing container header.",
-            )
-
+        # Guaranteed non-None because validate_container_header requires >= 25 bytes.
+        assert tmp_enc_path is not None and tmp_enc_handle is not None
         await asyncio.to_thread(_sync_and_close, tmp_enc_handle)
         tmp_enc_handle = None
 
@@ -329,8 +334,6 @@ async def handle_streaming_upload(
             "INVALID_MULTIPART",
             "Multipart field name is not valid UTF-8.",
         ) from None
-    except StorageError:
-        raise
     finally:
         if not handed_off and tmp_enc_path is not None:
             # Synchronous unlink guarantees cleanup even under task cancellation.

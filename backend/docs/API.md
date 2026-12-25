@@ -30,9 +30,8 @@ All settings are read from environment variables at startup:
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/` and `records/`). |
+| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/`, `records/`, and `.locks/`). |
 | `VAULTNEST_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Maximum allowed `.enc` upload size. Enforced before writing the full body to disk. |
-| `VAULTNEST_HOST` | `127.0.0.1` | Strictly restricted to `127.0.0.1` until authentication exists. |
 | `VAULTNEST_PORT` | `8000` | TCP port (`1`–`65535`). |
 
 ## 3. Running the Server
@@ -58,11 +57,11 @@ The server binds only to `127.0.0.1` and does **not** install custom signal hand
 
 ## 4. Security Model (Pre-Auth Local Mode)
 
-1. **Loopback bind only:** `ApiSettings` rejects any `VAULTNEST_HOST` other than `127.0.0.1`.
+1. **Loopback bind only:** The server always binds strictly to `127.0.0.1` (there is no host configuration option until authentication exists).
 2. **Localhost `Host` header check:** Accepts only `localhost`, `127.0.0.1`, or `[::1]` (with optional valid port). Missing, duplicate, or external `Host` headers receive `400 Bad Request`.
 3. **Exact same-origin protection for `POST` and `DELETE`:**
    - **No CORS** (`CORSMiddleware` is not enabled).
-   - If `Origin` is present, it must match the request's **exact scheme, host, AND port** (e.g., `http://127.0.0.1:8000` rejects `http://127.0.0.1:8001`, `http://localhost:8000`, `https://127.0.0.1:8000`, `null`, and external origins with `403 Forbidden`).
+   - If `Origin` is present, it must match the request's **exact scheme, host, AND port** (e.g., `http://127.0.0.1:8000` rejects `http://127.0.0.1:8001`, `http://localhost:8000`, `https://127.0.0.1:8000`, `null`, malformed URLs like `http://[bad`, and external origins with `403 Forbidden`).
    - If `Origin` is absent and `Referer` is present, the same exact scheme/host/port check applies to `Referer`.
    - `Sec-Fetch-Site: cross-site` is rejected with `403 Forbidden`.
    - Non-browser clients that omit `Origin`/`Referer` (such as `curl`) are allowed.
@@ -80,8 +79,10 @@ Accepts `multipart/form-data` with exactly two fields: `enc` and `meta`.
 - Streams directly into `<storage_dir>/files/.<random>.tmp` (never spools to `/tmp`, written to disk **once**).
 - Computes SHA-256 and validates the 25-byte `VNST` header in the same pass.
 - Enforces `VAULTNEST_MAX_UPLOAD_BYTES` via both `Content-Length` pre-check and a live raw byte counter before writing the full body to disk.
+- Requires the multipart parser's `on_end` callback before committing, rejecting truncated bodies with `400 INVALID_MULTIPART`.
 - Caps `meta` at `64 KiB`.
 - Removes the temp file on any error, limit violation, or client disconnect.
+- Acquires the storage layer's per-file-ID bucket lock only during commit (never during network upload) so a concurrent `DELETE` cannot interleave.
 
 ```bash
 curl -i -X POST http://127.0.0.1:8000/files \

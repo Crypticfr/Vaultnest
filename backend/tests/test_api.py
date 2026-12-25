@@ -92,7 +92,6 @@ class VaultNestApiTests(unittest.TestCase):
         self.settings = ApiSettings(
             storage_dir=self.storage_dir,
             max_upload_bytes=self.max_upload_bytes,
-            host="127.0.0.1",
             port=8000,
         )
         self.app = create_app(self.settings)
@@ -334,6 +333,39 @@ class VaultNestApiTests(unittest.TestCase):
         asyncio.run(_run_chunked_overflow())
         self._assert_no_tmp_files()
 
+        # Check truncated multipart bodies (both part orders, missing closing boundary) are rejected
+        for meta_first in (False, True):
+            for cut in (4, 28):
+                with self.subTest(meta_first=meta_first, cut=cut):
+                    fid_trunc = secrets.token_hex(16)
+                    enc_trunc = make_enc(fid_trunc)
+                    meta_trunc = make_meta(fid_trunc)
+                    parts = [
+                        ("enc", f"{fid_trunc}.enc", enc_trunc),
+                        ("meta", f"{fid_trunc}.meta.json", meta_trunc),
+                    ]
+                    if meta_first:
+                        parts.reverse()
+                    full_body, ct_trunc = build_multipart_body(parts)
+                    trunc_resp = self.client.post(
+                        "/files",
+                        content=full_body[:-cut],
+                        headers={"Content-Type": ct_trunc},
+                    )
+                    self.assertEqual(trunc_resp.status_code, 400)
+                    self.assertEqual(trunc_resp.json()["error"]["code"], "INVALID_MULTIPART")
+                    self._assert_no_tmp_files()
+                    paths = get_storage_paths(self.storage_dir)
+                    self.assertFalse((paths.records_dir / f"{fid_trunc}.server.json").exists())
+                    self.assertFalse((paths.files_dir / f"{fid_trunc}.enc").exists())
+                    self.assertFalse((paths.files_dir / f"{fid_trunc}.meta.json").exists())
+
+                    # Uploading the same file ID again with a complete body must succeed.
+                    _, _, _, retry_resp = self._upload(
+                        fid_trunc, enc_bytes=enc_trunc, meta_bytes=meta_trunc
+                    )
+                    self.assertEqual(retry_resp.status_code, 201)
+
     def test_upload_disconnect_cleans_up_temp_file(self) -> None:
         fid = secrets.token_hex(16)
         enc_bytes = make_enc(fid, payload=b"z" * (1200 * 1024))
@@ -361,11 +393,38 @@ class VaultNestApiTests(unittest.TestCase):
         asyncio.run(_run_disconnect())
         self._assert_no_tmp_files()
 
-    # --- Security: loopback bind, Host header, exact Origin/Referer ---
+    # --- Security: Host header, exact Origin/Referer, malformed URLs ---
 
-    def test_refuses_non_loopback_host_setting(self) -> None:
-        with self.assertRaises(ValueError):
-            ApiSettings(storage_dir=self.storage_dir, host="0.0.0.0")
+    def test_malformed_origin_and_referer_return_403(self) -> None:
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc(fid)
+        meta_bytes = make_meta(fid)
+        for bad_url in ("http://[bad", "https://[::1:8000", "http://127.0.0.1:notaport"):
+            with self.subTest(bad_url=bad_url):
+                _, _, _, up_orig = self._upload(
+                    fid,
+                    enc_bytes=enc_bytes,
+                    meta_bytes=meta_bytes,
+                    headers={"Origin": bad_url},
+                )
+                self.assertEqual(up_orig.status_code, 403)
+                del_orig = self.client.delete(
+                    f"/files/{fid}", headers={"Origin": bad_url}
+                )
+                self.assertEqual(del_orig.status_code, 403)
+
+                _, _, _, up_ref = self._upload(
+                    fid,
+                    enc_bytes=enc_bytes,
+                    meta_bytes=meta_bytes,
+                    headers={"Referer": bad_url + "/page"},
+                )
+                self.assertEqual(up_ref.status_code, 403)
+                del_ref = self.client.delete(
+                    f"/files/{fid}", headers={"Referer": bad_url + "/page"}
+                )
+                self.assertEqual(del_ref.status_code, 403)
+        self._assert_no_tmp_files()
 
     def test_rejects_non_localhost_host_headers(self) -> None:
         for bad_host in ("evil.example", "testserver", "127.0.0.1:99999", "evil@127.0.0.1:8000"):

@@ -847,6 +847,128 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
             open_verified_enc_file(loaded_rec, enc_path)
         self.assertEqual(ctx.exception.code, "CORRUPTED_FILE")
 
+    def test_delete_mid_commit_serialised_across_threads_and_processes(self) -> None:
+        """Delete racing with add/commit must never leave a record pointing to missing files."""
+        import io
+        import threading
+
+        # --- Thread race: delete runs while commit_staged_enc is between .enc and .server.json ---
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc_container(fid)
+        meta_bytes = make_meta_bytes(fid)
+        paths = get_storage_paths(self.storage_dir)
+
+        delete_errors: list[BaseException] = []
+        delete_thread: threading.Thread | None = None
+        real_write_atomic = atomic.write_new_bytes_atomic
+
+        def trigger_delete_before_record(
+            dest_path: Path, data: bytes, *, sync_dir: bool = True
+        ) -> None:
+            nonlocal delete_thread
+            if str(dest_path).endswith(".server.json") and delete_thread is None:
+                def _deleter() -> None:
+                    try:
+                        delete_file(fid, storage_dir=self.storage_dir)
+                    except BaseException as exc:
+                        delete_errors.append(exc)
+
+                delete_thread = threading.Thread(target=_deleter, daemon=True)
+                delete_thread.start()
+                # Give the deleter a moment to either race ahead (bug) or block on flock (fix).
+                delete_thread.join(timeout=0.15)
+            real_write_atomic(dest_path, data, sync_dir=sync_dir)
+
+        with mock.patch.object(
+            storage, "write_new_bytes_atomic", side_effect=trigger_delete_before_record
+        ):
+            add_file_stream(io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir)
+
+        self.assertIsNotNone(delete_thread)
+        assert delete_thread is not None
+        delete_thread.join(timeout=3)
+        self.assertFalse(delete_thread.is_alive(), "delete thread hung waiting on lock")
+        self.assertEqual(delete_errors, [])
+
+        # Invariant: either all 3 files exist or NONE exist (never record without .enc/.meta).
+        rec_exists = (paths.records_dir / f"{fid}.server.json").exists()
+        enc_exists = (paths.files_dir / f"{fid}.enc").exists()
+        meta_exists = (paths.files_dir / f"{fid}.meta.json").exists()
+        self.assertEqual(rec_exists, enc_exists)
+        self.assertEqual(rec_exists, meta_exists)
+        self.assertFalse(rec_exists, "Expected delete to remove all 3 files after commit")
+
+        # --- Cross-process race: second process calls delete_file while commit holds lock ---
+        fid2 = secrets.token_hex(16)
+        enc2 = make_enc_container(fid2)
+        meta2 = make_meta_bytes(fid2)
+        del_proc: subprocess.Popen[str] | None = None
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        child_code = (
+            f"import sys; sys.path.insert(0, {str(BACKEND_DIR)!r}); "
+            "from vaultnest_storage import delete_file; "
+            f"delete_file({fid2!r}, storage_dir={str(self.storage_dir)!r})"
+        )
+
+        def trigger_proc_delete_before_record(
+            dest_path: Path, data: bytes, *, sync_dir: bool = True
+        ) -> None:
+            nonlocal del_proc
+            if str(dest_path).endswith(".server.json") and del_proc is None:
+                del_proc = subprocess.Popen(
+                    [sys.executable, "-c", child_code],
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    # With the lock held, the child must stay blocked until commit finishes.
+                    del_proc.wait(timeout=0.35)
+                except subprocess.TimeoutExpired:
+                    pass
+            real_write_atomic(dest_path, data, sync_dir=sync_dir)
+
+        with mock.patch.object(
+            storage, "write_new_bytes_atomic", side_effect=trigger_proc_delete_before_record
+        ):
+            add_file_stream(io.BytesIO(enc2), meta2, storage_dir=self.storage_dir)
+
+        self.assertIsNotNone(del_proc)
+        assert del_proc is not None
+        try:
+            _, stderr = del_proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            del_proc.kill()
+            del_proc.wait(timeout=2)
+            self.fail("child delete process hung waiting on lock")
+        self.assertEqual(del_proc.returncode, 0, stderr)
+
+        self.assertFalse((paths.records_dir / f"{fid2}.server.json").exists())
+        self.assertFalse((paths.files_dir / f"{fid2}.enc").exists())
+        self.assertFalse((paths.files_dir / f"{fid2}.meta.json").exists())
+
+    def test_delete_works_when_locks_dir_missing(self) -> None:
+        legacy_dir = self.root / "legacy_storage"
+        paths = get_storage_paths(legacy_dir)
+        paths.files_dir.mkdir(parents=True)
+        paths.records_dir.mkdir(parents=True)
+        self.assertFalse(paths.locks_dir.exists())
+
+        # Non-existent ID raises FILE_NOT_FOUND without creating .locks/.
+        missing_id = secrets.token_hex(16)
+        with self.assertRaises(StorageError) as ctx:
+            delete_file(missing_id, storage_dir=legacy_dir)
+        self.assertEqual(ctx.exception.code, "FILE_NOT_FOUND")
+        self.assertFalse(paths.locks_dir.exists())
+
+        # Incomplete entry with no .locks/ directory is removed cleanly.
+        orphan_id = secrets.token_hex(16)
+        (paths.files_dir / f"{orphan_id}.enc").write_bytes(b"orphan")
+        res = delete_file(orphan_id, storage_dir=legacy_dir)
+        self.assertTrue(res.was_incomplete)
+        self.assertFalse((paths.files_dir / f"{orphan_id}.enc").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

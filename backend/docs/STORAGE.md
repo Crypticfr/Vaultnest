@@ -12,6 +12,8 @@ By default, storage lives in `./storage` (configurable via `--storage-dir` or th
 
 ```text
 storage/
+├── .locks/
+│   └── <00..ff>.lock           # Fixed 256-bucket flock files (0 bytes, never unlinked)
 ├── files/
 │   ├── <fileId>.enc            # Exact client binary container (copied verbatim in 1 MiB chunks)
 │   └── <fileId>.meta.json      # Exact client metadata JSON (copied verbatim, <= 64 KiB)
@@ -100,6 +102,15 @@ If the process is killed with `SIGKILL` or power is lost between publishing `.en
 5. Fails with `CORRUPTED_FILE` if size or SHA-256 mismatches (removing the temp file).
 6. Stages `.meta.json` into a temp file in `--out`, then publishes `.enc` and `.meta.json` with `os.link()` + `unlink()`, followed by a single `fsync_dir(out_dir)`.
 7. On any error (including `SystemExit` from CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), all temp files and any file published by this call are removed so `--out` contains no partial output.
+
+### Cross-process per-file-ID locking
+`commit_staged_enc()` (used by `add_file()`, `add_file_stream()`, and `POST /files`) and `delete_file()` serialise access per `fileId` using a fixed **256-bucket `fcntl.flock()` pool** (`storage/.locks/<00..ff>.lock`, keyed by the first two hex characters of `fileId`):
+- Lock files are **never unlinked**, avoiding the POSIX unlink/inode race and capping disk usage at 256 zero-byte files.
+- Uses `fcntl.flock()` on a fresh `fd` per operation (not `lockf()`), so it is safe across both **processes** (CLI + API) and **threads**.
+- Blocks in the kernel with zero busy-waiting or polling. In FastAPI, both commit and delete run in worker threads (`asyncio.to_thread()` / normal `def` handler) so the event loop never blocks.
+- The lock covers only the local duplicate re-check, commit, rollback, and delete steps — never network upload streaming.
+- Each operation acquires at most one bucket lock (no deadlocks). On exception, `SystemExit`, or `SIGKILL`, closing the `fd` releases the lock automatically.
+- `delete_file()` still works if `.locks/` does not exist yet (creating it only when at least one file for `fileId` is present).
 
 ### Clean deletion order on `delete`
 Removes in reverse commit order: `records/<fileId>.server.json` (with `fsync_dir(records/)`), then `files/<fileId>.meta.json`, then `files/<fileId>.enc` (with `fsync_dir(files/)`). Deleting the record first guarantees the entry disappears from `list` immediately even if interrupted midway.

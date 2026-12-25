@@ -45,58 +45,50 @@ def parse_host_header(raw_host: str, scheme: str) -> tuple[str, int] | None:
     return host, port
 
 
-def parse_origin_header(raw_origin: str) -> tuple[str, str, int] | None:
-    """Strictly parse an Origin header into (scheme, normalized_host, port).
+def _parse_url_origin(raw: str, *, allow_path: bool) -> tuple[str, str, int] | None:
+    """Strictly parse an Origin or Referer URL into (scheme, normalized_host, port).
 
-    Returns None for 'null', non-http(s) schemes, userinfo, paths, or bad ports.
+    Returns None for 'null', malformed URLs (e.g., invalid IPv6 brackets),
+    non-http(s) schemes, userinfo, invalid ports, or disallowed path/query/fragment.
     """
-    if not raw_origin or raw_origin.lower() == "null":
+    if not raw or (not allow_path and raw.lower() == "null"):
         return None
-    # Use urlsplit after ensuring no whitespace/control chars or path/query/fragment.
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_origin):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         return None
-    parts = urlsplit(raw_origin)
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         return None
     if parts.username is not None or parts.password is not None:
         return None
-    if parts.path not in ("", ) or parts.query or parts.fragment:
+    if not allow_path and (parts.path != "" or parts.query or parts.fragment):
         return None
     if parts.hostname is None:
         return None
-    try:
-        port = parts.port if parts.port is not None else _default_port(scheme)
-    except ValueError:
+    resolved_port = port if port is not None else _default_port(scheme)
+    if not (1 <= resolved_port <= 65535):
         return None
-    if not (1 <= port <= 65535):
-        return None
-    return scheme, parts.hostname.lower(), port
-
-
-def parse_referer_origin(raw_referer: str) -> tuple[str, str, int] | None:
-    """Extract (scheme, normalized_host, port) from a Referer URL header."""
-    if not raw_referer or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_referer):
-        return None
-    parts = urlsplit(raw_referer)
-    scheme = parts.scheme.lower()
-    if scheme not in ("http", "https"):
-        return None
-    if parts.username is not None or parts.password is not None:
-        return None
-    if parts.hostname is None:
-        return None
-    try:
-        port = parts.port if parts.port is not None else _default_port(scheme)
-    except ValueError:
-        return None
-    if not (1 <= port <= 65535):
-        return None
-    return scheme, parts.hostname.lower(), port
+    return scheme, parts.hostname.lower(), resolved_port
 
 
 def _get_header_values(headers: list[tuple[bytes, bytes]], name: bytes) -> list[str]:
     return [value.decode("latin-1") for key, value in headers if key.lower() == name]
+
+
+async def _send_error(
+    scope: dict[str, Any],
+    receive: Any,
+    send: Any,
+    status_code: int,
+    code: str,
+    message: str,
+) -> None:
+    response = error_response(status_code, code, message)
+    await response(scope, receive, send)
 
 
 class LocalSecurityMiddleware:
@@ -113,20 +105,19 @@ class LocalSecurityMiddleware:
         headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
         scheme = str(scope.get("scheme", "http")).lower()
         if scheme not in ("http", "https"):
-            response = error_response(400, "INVALID_SCHEME", "Unsupported URL scheme.")
-            await response(scope, receive, send)
+            await _send_error(scope, receive, send, 400, "INVALID_SCHEME", "Unsupported URL scheme.")
             return
 
         host_values = _get_header_values(headers, b"host")
         if len(host_values) != 1:
-            response = error_response(400, "INVALID_HOST", "Invalid or missing Host header.")
-            await response(scope, receive, send)
+            await _send_error(scope, receive, send, 400, "INVALID_HOST", "Invalid or missing Host header.")
             return
 
         parsed_host = parse_host_header(host_values[0], scheme)
         if parsed_host is None:
-            response = error_response(400, "INVALID_HOST", "Only localhost Host headers are allowed.")
-            await response(scope, receive, send)
+            await _send_error(
+                scope, receive, send, 400, "INVALID_HOST", "Only localhost Host headers are allowed."
+            )
             return
 
         req_host, req_port = parsed_host
@@ -135,49 +126,63 @@ class LocalSecurityMiddleware:
         if method in STATE_CHANGING_METHODS:
             fetch_sites = _get_header_values(headers, b"sec-fetch-site")
             if any(val.strip().lower() == "cross-site" for val in fetch_sites):
-                response = error_response(
-                    403, "CROSS_ORIGIN_FORBIDDEN", "Cross-site requests are not allowed."
+                await _send_error(
+                    scope,
+                    receive,
+                    send,
+                    403,
+                    "CROSS_ORIGIN_FORBIDDEN",
+                    "Cross-site requests are not allowed.",
                 )
-                await response(scope, receive, send)
                 return
 
             origin_values = _get_header_values(headers, b"origin")
             if origin_values:
                 if len(origin_values) != 1:
-                    response = error_response(
-                        403, "CROSS_ORIGIN_FORBIDDEN", "Multiple Origin headers are not allowed."
+                    await _send_error(
+                        scope,
+                        receive,
+                        send,
+                        403,
+                        "CROSS_ORIGIN_FORBIDDEN",
+                        "Multiple Origin headers are not allowed.",
                     )
-                    await response(scope, receive, send)
                     return
-                parsed_origin = parse_origin_header(origin_values[0])
+                parsed_origin = _parse_url_origin(origin_values[0], allow_path=False)
                 # Must match the request's exact scheme, host, AND port (not any localhost port).
                 if parsed_origin != (scheme, req_host, req_port):
-                    response = error_response(
+                    await _send_error(
+                        scope,
+                        receive,
+                        send,
                         403,
                         "CROSS_ORIGIN_FORBIDDEN",
                         "Origin header does not match request host and port.",
                     )
-                    await response(scope, receive, send)
                     return
             else:
                 referer_values = _get_header_values(headers, b"referer")
                 if referer_values:
                     if len(referer_values) != 1:
-                        response = error_response(
+                        await _send_error(
+                            scope,
+                            receive,
+                            send,
                             403,
                             "CROSS_ORIGIN_FORBIDDEN",
                             "Multiple Referer headers are not allowed.",
                         )
-                        await response(scope, receive, send)
                         return
-                    parsed_ref = parse_referer_origin(referer_values[0])
+                    parsed_ref = _parse_url_origin(referer_values[0], allow_path=True)
                     if parsed_ref != (scheme, req_host, req_port):
-                        response = error_response(
+                        await _send_error(
+                            scope,
+                            receive,
+                            send,
                             403,
                             "CROSS_ORIGIN_FORBIDDEN",
                             "Referer header does not match request host and port.",
                         )
-                        await response(scope, receive, send)
                         return
 
         await self.app(scope, receive, send)
