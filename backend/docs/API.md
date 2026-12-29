@@ -2,17 +2,18 @@
 
 Minimal FastAPI layer over `vaultnest_storage` for storing, listing, verifying, downloading, and deleting opaque client-encrypted `.enc` and `.meta.json` pairs.
 
-**Security boundary:** The server never decrypts anything and never receives passwords, keys, or plaintext. There are no accounts, database, or web UI yet.
+**Security boundary:** The server never decrypts anything and never receives passwords, `wrapKey`, `masterKey`, recovery keys, file keys, or plaintext. SQLite stores only user auth verifiers (salted Argon2id of client `authKey`), hashed session tokens (`SHA-256`), opaque wrapped keys, and file integrity metadata. There is no web UI yet.
 
 ---
 
 ## 1. Requirements & Setup
 
 - **Python:** `3.11+`
-- **Dependencies:** pinned in [requirements.txt](../requirements.txt) (releases at least two weeks old as of 2026-12-25):
+- **Dependencies:** pinned in [requirements.txt](../requirements.txt) (releases at least two weeks old as of 2026-12-29):
   - `fastapi==0.168.0`
   - `uvicorn==0.56.0`
   - `python-multipart==0.0.34`
+  - `argon2-cffi==25.1.0`
   - `httpx==0.29.0` (used by `fastapi.testclient.TestClient` in tests)
 
 From `backend/`:
@@ -30,9 +31,13 @@ All settings are read from environment variables at startup:
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/`, `records/`, and `.locks/`). |
+| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/`, `.locks/`, and `vaultnest.db`). |
 | `VAULTNEST_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Maximum allowed `.enc` upload size. Enforced before writing the full body to disk. |
 | `VAULTNEST_PORT` | `8000` | TCP port (`1`–`65535`). |
+| `VAULTNEST_ALLOW_SIGNUP` | `false` | Enables `POST /auth/register` when `true`. Keep `false` on personal servers when not adding users. |
+| `VAULTNEST_SECURE_COOKIE` | `false` | Sets `Secure` on the session cookie. **Set `true` behind Caddy/HTTPS.** |
+| `VAULTNEST_SESSION_TTL_SECONDS` | `604800` (7 days) | Session cookie and DB record lifetime. |
+| `VAULTNEST_DEFAULT_QUOTA_BYTES` | `10737418240` (10 GiB) | Default per-user storage quota (`.enc` + `.meta.json`). |
 
 ## 3. Running the Server
 
@@ -55,7 +60,7 @@ The server binds only to `127.0.0.1` and does **not** install custom signal hand
 
 ---
 
-## 4. Security Model (Pre-Auth Local Mode)
+## 4. Security Model (Local / Reverse-Proxy Mode)
 
 1. **Loopback bind only:** The server always binds strictly to `127.0.0.1` (there is no host configuration option until authentication exists).
 2. **Localhost `Host` header check:** Accepts only `localhost`, `127.0.0.1`, or `[::1]` (with optional valid port). Missing, duplicate, or external `Host` headers receive `400 Bad Request`.
@@ -70,7 +75,21 @@ The server binds only to `127.0.0.1` and does **not** install custom signal hand
 
 ---
 
-## 5. Endpoints & `curl` Examples
+## 5. Authentication Endpoints
+
+The server never receives passwords, `wrapKey`, or `masterKey`. Client `authKey` (32 bytes, base64) is hashed with salted Argon2id (`argon2-cffi`) before storing; session tokens are 256-bit CSPRNG strings with only `SHA-256(token)` stored in SQLite.
+
+| Endpoint | Auth? | Description |
+| --- | --- | --- |
+| `POST /auth/register` | No (gated by `VAULTNEST_ALLOW_SIGNUP`) | Registers `{username, accountId, kdf, authKey, passwordWrappedMasterKey, recoveryWrappedMasterKey}`, sets `vn_session` cookie (`HttpOnly; SameSite=Strict`). Returns `403 SIGNUP_DISABLED` when closed, `409 ACCOUNT_EXISTS` on duplicates. |
+| `POST /auth/login/params` | No (rate-limited) | Takes `{username}`, returns `{accountId, kdf}`. Unknown usernames receive deterministic fake params (HMAC using persisted `server_meta` secret). |
+| `POST /auth/login` | No (rate-limited) | Takes `{username, authKey}`, verifies via Argon2id (with dummy verify on unknown user), sets `vn_session` cookie, returns wrapped master keys + quota + `indexVersion`. |
+| `POST /auth/logout` | Optional | Deletes session row from SQLite and clears `vn_session` cookie. |
+| `GET /auth/me` | Required | Returns `{accountId, username, quotaBytes, usedBytes, indexVersion}`. |
+
+Every `/files` endpoint below requires a valid `vn_session` cookie and scopes queries strictly to `owner_id`. Requesting or deleting another user's `fileId` (or an unowned leftover) returns `404 Not Found`. At startup, `create_app()` calls `db.init_db()` once (creating `vaultnest.db`, enabling WAL + `0o600` permissions, and running migrations); quota enforcement during `POST /files` uses a short SQLite `BEGIN IMMEDIATE` transaction so concurrent uploads cannot exceed `quotaBytes`.
+
+## 6. File Endpoints & `curl` Examples
 
 ### `POST /files` — Upload `.enc` and `.meta.json`
 
@@ -146,7 +165,7 @@ curl -fL http://127.0.0.1:8000/files/<file-id>/meta -o <file-id>.meta.json
 
 ### `DELETE /files/{id}` — Delete stored or incomplete entry
 
-Deletes `.server.json`, `.meta.json`, and `.enc` (including leftover incomplete entries with no server record):
+Deletes the SQLite record in `vaultnest.db`, `.meta.json`, and `.enc` (including leftover incomplete entries with no DB row):
 
 ```bash
 curl -i -X DELETE http://127.0.0.1:8000/files/<file-id>
@@ -174,13 +193,18 @@ Response (`200 OK`):
 | `FILE_NOT_FOUND` | `404 Not Found` |
 | `DUPLICATE_FILE`, `INCOMPLETE_ENTRY`, `FILE_EXISTS` | `409 Conflict` |
 | `FILE_TOO_LARGE` | `413 Payload Too Large` |
+| `QUOTA_EXCEEDED` | `507 Insufficient Storage` |
+| `DB_BUSY` | `503 Service Unavailable` |
 | `CORRUPT_RECORD`, `CORRUPTED_METADATA`, `CORRUPTED_FILE`, `HARDLINK_UNSUPPORTED`, `WRITE_FAILED`, `IO_ERROR` | `500 Internal Server Error` |
 
 API-level errors:
 
-- `INVALID_HOST`, `INVALID_SCHEME`, `INVALID_REQUEST`, `INVALID_MULTIPART` → `400`
-- `CROSS_ORIGIN_FORBIDDEN` → `403`
+- `INVALID_HOST`, `INVALID_SCHEME`, `INVALID_REQUEST`, `INVALID_MULTIPART`, `INVALID_USERNAME`, `INVALID_AUTH_PAYLOAD`, `INVALID_KDF_PARAMS`, `INVALID_JSON` → `400`
+- `AUTH_REQUIRED`, `INVALID_CREDENTIALS` → `401`
+- `CROSS_ORIGIN_FORBIDDEN`, `SIGNUP_DISABLED` → `403`
+- `ACCOUNT_EXISTS` → `409`
 - `PAYLOAD_TOO_LARGE` → `413`
+- `RATE_LIMITED` → `429`
 - `INTERNAL_ERROR` → `500`
 
 ---
@@ -191,6 +215,8 @@ API-level errors:
 - **Single-pass download hashing:** `iter_verified_enc_chunks()` uses one reused `1 MiB` `bytearray`/`memoryview` buffer, hashes inline, aborts immediately if a file exceeds `storedSize`, and holds back only the single final chunk until SHA-256 passes.
 - **Pure ASGI security middleware:** Avoids `BaseHTTPMiddleware` stream wrapping overhead on uploads and downloads.
 - **Normal `def` handlers:** `GET /files`, `GET /files/{id}`, `GET /files/{id}/meta`, and `DELETE /files/{id}` run in FastAPI's threadpool. `POST /files` is `async def` solely to iterate `request.stream()`, offloading all blocking disk calls via `asyncio.to_thread()`.
+- **Bounded Argon2id concurrency:** `create_app()` guards `register_user` and `login_user` with `asyncio.Semaphore(max_concurrent_auth)` (default `2`, ~`128 MiB` peak Argon2id RAM per worker process) so bursts cannot starve worker threads or exhaust RAM on low-end hardware. Waiting requests stay on the event loop without occupying worker threads. Because `asyncio.to_thread()` cannot stop a running thread on client cancellation, the semaphore slot is released inside the worker thread's `finally` block (via `loop.call_soon_threadsafe`) only after Argon2id actually finishes. Note: running multiple Uvicorn workers gives each worker process its own independent limit (`workers × max_concurrent_auth`). `login_user()` also closes SQLite before running Argon2id verification.
+- **No blocking DB calls in async callbacks:** `upload.py` defers the fast-fail duplicate check after parsing `meta` to `asyncio.to_thread()`.
 - **No busy loops, no polling, no removed safety checks.**
 
 ---
@@ -245,10 +271,20 @@ API-level errors:
 
 ---
 
-## 9. Running Tests
+## 9. Running Tests & Benchmarks
 
-From `backend/` (with `.venv` activated):
+From the repository root (with `backend/.venv` installed):
 
 ```bash
-python3 -B -W error -m unittest discover -s tests -v
+# Unit & regression tests with ResourceWarning detection
+backend/.venv/bin/python3 -B -W error::ResourceWarning -m unittest discover -s backend/tests -v
+
+# Real TypeScript-crypto <-> FastAPI end-to-end integration tests
+npm run build
+node --test backend/tests/integration_e2e.mjs
+
+# Optional CPU, memory, latency & contention benchmark
+backend/.venv/bin/python3 -B backend/bench.py --max-upload-mib 100 --runs 2
 ```
+
+> **Note:** The software has not undergone an independent security audit and is not claimed production-ready. Always place behind HTTPS (e.g., Caddy or Tailscale) and set `VAULTNEST_SECURE_COOKIE=true` outside localhost.

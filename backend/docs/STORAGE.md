@@ -17,30 +17,56 @@ storage/
 ├── files/
 │   ├── <fileId>.enc            # Exact client binary container (copied verbatim in 1 MiB chunks)
 │   └── <fileId>.meta.json      # Exact client metadata JSON (copied verbatim, <= 64 KiB)
-└── records/
-    └── <fileId>.server.json    # Server-only integrity and bookkeeping record
+└── vaultnest.db                # SQLite metadata database (mode 0600, WAL mode, FULL sync)
+    ├── vaultnest.db-wal        # Write-ahead log sidecar (mode 0600, created by SQLite)
+    └── vaultnest.db-shm        # Shared-memory index sidecar (mode 0600, created by SQLite)
 ```
 
 All directories are created with mode `0o700`. Active temporary files are created inside their target directory as `.<32-random-hex>.tmp` with mode `0o600` (`O_CREAT | O_EXCL`).
 
-### Why `records/` is separate from `files/`
+### Why server metadata is separate from `files/`
 1. Client metadata (`<fileId>.meta.json`) is stored **bit-for-bit intact** — never re-serialized or augmented with server fields.
-2. `list_files()` scans only `records/*.server.json`, so uncommitted `.enc`/`.meta.json` pairs left by a crash or stale `.tmp` files never appear in listings.
+2. `list_files()` / `scan_files()` query only the `files` table in `vaultnest.db`, so uncommitted `.enc`/`.meta.json` pairs left by a crash or stale `.tmp` files never appear in listings.
+
+*(Legacy `records/*.server.json` helpers remain in the codebase temporarily until a one-time importer migrates existing records into SQLite.)*
 
 ---
 
-## 2. Server Record Format (`records/<fileId>.server.json`)
+## 2. Server Record Format (`vaultnest.db`)
 
-```json
-{
-  "fileId": "0123456789abcdef0123456789abcdef",
-  "storedSize": 4194374,
-  "sha256": "<64 lowercase hex chars: SHA-256 of .enc>",
-  "metaSize": 392,
-  "metaSha256": "<64 lowercase hex chars: SHA-256 of .meta.json>",
-  "uploadedAt": "2026-12-24T12:00:00.123456Z"
-}
+`PRAGMA foreign_keys = ON;` is enabled on every connection alongside `PRAGMA journal_mode=WAL;` and `PRAGMA synchronous=FULL;`.
+
+Tables in `vaultnest_storage/schema.sql`:
+- `users`: stores `user_id` (client's 32-hex `accountId`), lowercase ASCII `username`, salted Argon2id `auth_verifier` of client `authKey` (never raw `authKey` or password), public `kdf_*` params, opaque wrapped master keys, `quota_bytes`, and `index_version` (for a future encrypted, versioned file index).
+- `sessions`: stores only `token_hash` (`SHA-256` of random 256-bit cookie token), `user_id` (`ON DELETE CASCADE`), `created_at`, and `expires_at`.
+- `server_meta`: stores the persisted random secret used to generate deterministic fake login KDF params for unknown usernames.
+- `files`:
+
+```sql
+CREATE TABLE IF NOT EXISTS files (
+    file_id     TEXT PRIMARY KEY CHECK (length(file_id) = 32 AND file_id NOT GLOB '*[^0-9a-f]*'),
+    owner_id    TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    stored_size INTEGER NOT NULL CHECK (stored_size > 0),
+    sha256      TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    meta_size   INTEGER NOT NULL CHECK (meta_size > 0),
+    meta_sha256 TEXT NOT NULL CHECK (length(meta_sha256) = 64 AND meta_sha256 NOT GLOB '*[^0-9a-f]*'),
+    uploaded_at TEXT NOT NULL
+) STRICT;
 ```
+
+All `files` operations accept `owner_id` for strict per-user isolation and quota enforcement inside `file_id_lock`. When `owner_id` is set, accessing another user's file or deleting unowned incomplete leftovers raises `FILE_NOT_FOUND` (no cross-user leakage).
+
+Database settings in `vaultnest_storage/db.py`:
+- **Separated initialization (`init_db()` vs `connect()`):**
+  - `init_db(storage_dir, *, legacy_owner_id=None)` runs once at startup (or via `vaultnest-storage migrate`): creates `storage_dir` (`0o700`), pre-creates `vaultnest.db` (`0o600`, `O_CREAT | O_RDWR | O_NOFOLLOW` + `fchmod`), enables `PRAGMA journal_mode=WAL;`, runs schema creation / `PRAGMA user_version` migrations (currently `SCHEMA_VERSION = 2`), and chmods `-wal`/`-shm` sidecars to `0o600`.
+  - `connect(storage_dir)` opens the already-initialized DB in `mode=rw` URI mode (refusing uninitialized paths so a stray `0644` file is never created) and applies only per-connection settings (`row_factory = sqlite3.Row`, `PRAGMA foreign_keys = ON;`, `PRAGMA synchronous = FULL;`, `timeout=5.0`).
+- **Schema versioning & migration:**
+  - Pre-versioned v1 databases (`files` table without `owner_id`) with 0 rows upgrade automatically to v2.
+  - Non-empty v1 databases refuse migration unless an explicit existing `legacy_owner_id` is passed (`migrate --owner <user-id>`), preventing silent ownership guessing or data loss.
+  - Newer `user_version` values are rejected with `MigrationError`.
+- `schema.sql` is cached once at import time instead of being re-read on disk.
+- All fields are also re-validated in Python (`_row_to_server_record`) when read, catching corrupted or pre-CHECK databases.
+- **Atomic quota enforcement:** `commit_staged_enc()` wraps duplicate re-check, owner lookup, quota check (`SUM(stored_size + meta_size)`), local `.enc`/`.meta.json` publish, and `INSERT INTO files` inside a short SQLite `BEGIN IMMEDIATE` write transaction (`db.write_transaction`), never held during network streaming. This guarantees concurrent uploads for different file IDs cannot exceed quota.
 
 | Field | Purpose |
 | --- | --- |
@@ -67,7 +93,7 @@ All directories are created with mode `0o700`. Active temporary files are create
 ## 4. Atomic Publishing, Durability & Failure Handling
 
 ### No-overwrite publishing
-All brand-new files (`.enc`, `.meta.json`, `.server.json`, and `get` outputs) are written to a unique `0600` temp file in the destination directory, flushed, file-`fsync`ed, closed, and published using:
+All brand-new files (`.enc`, `.meta.json`, and `get` outputs) are written to a unique `0600` temp file in the destination directory, flushed, file-`fsync`ed, closed, and published using:
 
 ```text
 os.link(tmp_path, dest_path)  ->  os.unlink(tmp_path)  ->  fsync_dir(dest_dir)
@@ -76,26 +102,41 @@ os.link(tmp_path, dest_path)  ->  os.unlink(tmp_path)  ->  fsync_dir(dest_dir)
 `os.link()` fails atomically with `EEXIST` if `dest_path` already exists, eliminating the TOCTOU race in check-then-rename. If the filesystem does not support hard links (`EXDEV`, `ENOTSUP`, `EOPNOTSUPP`, `EPERM`), the operation fails with `HARDLINK_UNSUPPORTED` rather than falling back to an overwriting `os.replace()`.
 
 ### Commit order and failure rollback on `add`
-Files are published in strict order:
+Files are published in strict order inside `file_id_lock` and a short SQLite `BEGIN IMMEDIATE` transaction:
 
-1. `files/<fileId>.enc`
-2. `files/<fileId>.meta.json`
-3. `records/<fileId>.server.json` (commit point)
+1. Re-check duplicates, verify owner, and verify `used_bytes + stored_size + meta_size <= quota_bytes`
+2. Publish `files/<fileId>.enc` (`sync_dir=False`)
+3. Publish `files/<fileId>.meta.json` (`sync_dir=False`)
+4. Single `fsync_dir(files/)` covering both published directory entries
+5. `INSERT` into `vaultnest.db` (`files` table, `autocommit=False`) and `COMMIT` (commit point)
 
-- Each directory is `fsync`ed after publishing so directory entry changes survive sudden power loss on POSIX filesystems.
-- If any step fails (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync`.
-- Because `records/<fileId>.server.json` is written last, an interrupted or failed `add` never appears in `list`.
-- `list_files()` scans only `records/*.server.json`, skips invalid or corrupt entries (such as `junk.server.json` or malformed JSON) so one bad file cannot break the whole listing, and returns valid records. `scan_files()` returns `(records, errors)` so callers such as the CLI can report each skipped entry on `stderr` and exit non-zero.
+- Network streaming finishes completely **before** acquiring `file_id_lock` or `BEGIN IMMEDIATE`.
+- Batching both directory entries into a single `fsync_dir(files/)` reduces two directory fsync calls to one inside the write transaction while keeping full POSIX durability (`PRAGMA synchronous=FULL;`).
+- If any step fails before `COMMIT` (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), `db.write_transaction` rolls back the uncommitted DB insert and any active temp file is closed and unlinked — all while holding `file_id_lock`.
+- **Three-state post-failure commit verification (`_verify_commit_state`):**
+  - `CONFIRMED_COMMITTED`: The row exists in SQLite (checked on the original connection, or a fresh read connection if the original failed/closed). Published `.enc` and `.meta.json` are **preserved**.
+  - `CONFIRMED_NOT_COMMITTED`: A working database lookup confirms the row does not exist. Published files created by this call are rolled back in reverse order with directory `fsync`.
+  - `UNKNOWN`: Neither the original nor a fresh connection can verify commit state (e.g., DB outage after publish). Published files are **preserved**, a `CRITICAL` log entry records only non-secret identifiers (`file_id`, `owner_id`, exception type), and the original exception is re-raised. Recoverable leftover files are always preferred over irreversible data loss.
+- **Manual recovery for an `UNKNOWN` outcome:** Once SQLite is healthy again, check `GET /files` (or `vaultnest-storage list`) for `<fileId>`. If the record exists, the file is intact and no action is needed. If no record exists, remove the leftover files with admin `vaultnest-storage delete <fileId>` and ask the client to re-upload.
+- Lock timeout (`database is locked` / `busy`) raises `StorageError("DB_BUSY")` (`503 Service Unavailable` in the API) without leaving temp or published files.
+- **Why keep `BEGIN IMMEDIATE` across local publish + insert:** Splitting them would risk orphan committed rows visible to `list_files()` or require a two-phase `pending` DB state and crash reaper. On the development SSD, 4 concurrent users committing simultaneously measured `5.78 ms` median vs `5.73 ms` sequential — negligible contention compared to the simplicity and safety gained.
+- Lock ordering invariant: always `file_id_lock` first, then SQLite write lock (`BEGIN IMMEDIATE`), preventing lock-order deadlocks.
+- Because the SQLite row is committed last, an interrupted or failed `add` never appears in `list`.
+- `list_files()` / `scan_files()` query only the `files` table in `vaultnest.db` (preserving SQL `ORDER BY uploaded_at, file_id` without re-sorting in Python), skip invalid rows (e.g., from a corrupted or pre-CHECK database) so one bad row cannot break the whole listing, and return valid records. `scan_files()` returns `(records, errors)` so callers such as the CLI can report each skipped entry on `stderr` and exit non-zero.
 
 ### Incomplete entries (leftover files without a server record)
-If the process is killed with `SIGKILL` or power is lost between publishing `.enc`/`.meta.json` and committing `.server.json`, leftover files remain in `files/` without a record in `records/`:
+If the process is killed with `SIGKILL` or power is lost between publishing `.enc`/`.meta.json` and committing the SQLite row, leftover files remain in `files/` without a row in `vaultnest.db`:
 - `list` does **not** include them.
 - `add` detects them and fails clearly with `INCOMPLETE_ENTRY` (never overwriting them), instructing you to run `delete <file-id>` first.
 - `get` detects them and fails clearly with `INCOMPLETE_ENTRY`.
-- `delete <file-id>` removes leftover `.enc`/`.meta.json` files cleanly and reports `was_incomplete = True`.
+- `delete <file-id>` (admin mode, `owner_id=None`) removes leftover `.enc`/`.meta.json` files cleanly and reports `was_incomplete = True`. User-scoped deletes reject unowned leftovers with `FILE_NOT_FOUND`.
+
+### Legacy `.server.json` import & DB migration
+- `vaultnest-storage migrate [--owner <user-id>]`: initializes `vaultnest.db` or migrates a pre-versioned v1 DB to schema v2 (requiring explicit `--owner` if unowned rows exist).
+- `vaultnest-storage import-legacy --owner <user-id>`: scans `records/*.server.json`, validates record fields, verifies `.meta.json` and `.enc` integrity (size, SHA-256, container header), checks owner quota atomically via `BEGIN IMMEDIATE`, and inserts into `files` without deleting the original `.server.json` files.
 
 ### Verified retrieval with no partial output on `get`
-1. Validates `fileId`, reads and validates `records/<fileId>.server.json`.
+1. Validates `fileId`, loads and validates the row from `vaultnest.db` (`files` table).
 2. Checks destination paths in `--out` do not already exist (fast-fail; race safety via `os.link()`).
 3. Reads stored `.meta.json` (<= 64 KiB), verifies `metaSize`, `metaSha256` (constant-time `hmac.compare_digest`), and structural fields matching `fileId`.
 4. Streams stored `.enc` to a temp file in `--out` using a reused 1 MiB buffer, computing SHA-256 and exact byte count in one pass.
@@ -113,7 +154,7 @@ If the process is killed with `SIGKILL` or power is lost between publishing `.en
 - `delete_file()` still works if `.locks/` does not exist yet (creating it only when at least one file for `fileId` is present).
 
 ### Clean deletion order on `delete`
-Removes in reverse commit order: `records/<fileId>.server.json` (with `fsync_dir(records/)`), then `files/<fileId>.meta.json`, then `files/<fileId>.enc` (with `fsync_dir(files/)`). Deleting the record first guarantees the entry disappears from `list` immediately even if interrupted midway.
+Removes in reverse commit order: SQLite row in `vaultnest.db`, then `files/<fileId>.meta.json`, then `files/<fileId>.enc` (with `fsync_dir(files/)`), all inside `file_id_lock`. Deleting the DB row first guarantees the entry disappears from `list` immediately even if interrupted midway.
 
 ### Signal handling (library vs CLI)
 - `vaultnest_storage.atomic` maintains a thread-safe registry of active temp files protected by `threading.RLock()` (so a signal handler interrupting the same thread while it already holds the lock cannot deadlock) and exposes `cleanup_active_temp_files()`, **without** installing signal handlers. This keeps the library safe to import inside FastAPI / Uvicorn (which manage signals themselves).
@@ -138,9 +179,11 @@ Removes in reverse commit order: `records/<fileId>.server.json` (with `fsync_dir
 | `DUPLICATE_FILE` | Committed entry already exists for this `fileId`. |
 | `INCOMPLETE_ENTRY` | Leftover `.enc`/`.meta.json` exist without a server record. |
 | `FILE_EXISTS` | Destination file already exists (refusing to overwrite). |
-| `CORRUPT_RECORD` | Stored `.server.json` is malformed or inconsistent. |
+| `CORRUPT_RECORD` | Stored database row (or legacy `.server.json`) is malformed or inconsistent. |
 | `CORRUPTED_METADATA` | Stored `.meta.json` is missing or failed size/SHA-256 verification. |
 | `CORRUPTED_FILE` | Stored `.enc` is missing or failed size/SHA-256 verification. |
+| `QUOTA_EXCEEDED` | Upload or legacy import would exceed the owner's `quota_bytes`. |
+| `DB_BUSY` | SQLite write lock timed out (`database is locked` / `busy`). |
 | `INVALID_OUTPUT_DIR` | `--out` exists and is not a directory. |
 | `HARDLINK_UNSUPPORTED` | Filesystem does not support atomic `os.link()`. |
 | `WRITE_FAILED` | Write call made zero progress. |
@@ -161,7 +204,8 @@ Removes in reverse commit order: `records/<fileId>.server.json` (with `fsync_dir
 
 ## 7. Known Limitations
 
-- Whole-file deletion or rollback of a complete (`enc` + `meta` + `server.json`) tuple is not detected in format v1 (same limitation as the TypeScript prototype).
-- `SIGKILL` or sudden power loss may leave stale `.<random>.tmp` files or incomplete entries (`.enc`/`.meta.json` without `.server.json`). Incomplete entries are safely rejected by `add`/`get`, hidden from `list`, and removable with `delete <file-id>`.
+- Whole-file deletion or rollback of a complete (`enc` + `meta` + SQLite row) tuple is not detected in format v1 (same limitation as the TypeScript prototype).
+- `SIGKILL` or sudden power loss may leave stale `.<random>.tmp` files or incomplete entries (`.enc`/`.meta.json` without a SQLite row). Incomplete entries are safely rejected by `add`/`get`, hidden from `list`, and removable with admin `delete <file-id>`.
 - Requires a filesystem supporting POSIX hard links (`os.link`) and directory `fsync`.
-- No authentication, transport encryption, quotas, or database indexing yet (future milestone).
+- Account usage (`SUM(stored_size + meta_size)`) scans the user's rows; consider a transactional `used_bytes` counter in `users` once accounts exceed tens of thousands of files.
+- `list_files()` / `GET /files` are not yet paginated.

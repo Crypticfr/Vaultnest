@@ -87,6 +87,8 @@ async def handle_streaming_upload(
     request: Request,
     storage_dir: Path,
     max_upload_bytes: int,
+    *,
+    owner_id: str,
 ) -> ServerRecord:
     """Parse multipart 'enc' and 'meta' fields in one streaming pass and commit."""
     boundary = _parse_multipart_boundary(request.headers.get("content-type"))
@@ -116,6 +118,7 @@ async def handle_streaming_upload(
 
     # Coalesce small network chunks into a single flush buffer to minimise thread hops.
     enc_flush_buf = bytearray()
+    needs_existing_check = False
     multipart_finished = False
     tmp_enc_path: Path | None = None
     tmp_enc_handle: BinaryIO | None = None
@@ -220,13 +223,14 @@ async def handle_streaming_upload(
             enc_flush_buf.extend(view)
 
     def _on_part_end() -> None:
-        nonlocal meta_bytes, file_id, enc_done, header_checked, current_field
+        nonlocal meta_bytes, file_id, enc_done, header_checked, current_field, needs_existing_check
         if current_field == "meta":
             meta_bytes = bytes(meta_buf)
             meta_buf.clear()
             file_id = validate_client_metadata(meta_bytes)
-            # Fast-fail duplicates / incomplete entries before writing more .enc bytes.
-            _raise_existing_entry_error(paths, file_id)
+            # Defer SQLite/disk duplicate check to asyncio.to_thread() so we never
+            # run blocking I/O inside the event loop callback.
+            needs_existing_check = True
             if len(header_prefix) == CONTAINER_HEADER_BYTES and not header_checked:
                 validate_container_header(header_prefix, file_id)
                 header_checked = True
@@ -286,10 +290,16 @@ async def handle_streaming_upload(
                 slice_end = min(offset + BUFFER_SIZE, chunk_total)
                 parser.write(raw_chunk[offset:slice_end])
                 offset = slice_end
+                if needs_existing_check and file_id is not None:
+                    needs_existing_check = False
+                    await asyncio.to_thread(_raise_existing_entry_error, paths, file_id)
                 if len(enc_flush_buf) >= BUFFER_SIZE or enc_done:
                     await _flush_enc_buffer()
 
         parser.finalize()
+        if needs_existing_check and file_id is not None:
+            needs_existing_check = False
+            await asyncio.to_thread(_raise_existing_entry_error, paths, file_id)
         await _flush_enc_buffer()
 
         if not multipart_finished:
@@ -321,6 +331,7 @@ async def handle_streaming_upload(
             enc_hasher.hexdigest(),
             meta_bytes,
             storage_dir,
+            owner_id=owner_id,
         )
     except MultipartParseError:
         raise ApiError(

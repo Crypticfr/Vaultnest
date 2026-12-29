@@ -2,7 +2,7 @@
 
 Signal handlers (SIGINT/SIGTERM) are installed ONLY here so the reusable
 storage library never overrides signal management in hosts such as Uvicorn.
-Requires Python 3.10+.
+Requires Python 3.11+.
 """
 
 from __future__ import annotations
@@ -11,14 +11,17 @@ import argparse
 import signal
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from types import FrameType
 
+from . import db
 from .atomic import StorageError, cleanup_active_temp_files
 from .storage import (
     DEFAULT_STORAGE_DIR,
     add_file,
     delete_file,
     get_file,
+    import_legacy_records,
     scan_files,
 )
 
@@ -59,6 +62,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_parser.add_argument("enc_file", metavar="enc-file", help="Path to the .enc file.")
     add_parser.add_argument("meta_file", metavar="meta-file", help="Path to the .meta.json file.")
+    add_parser.add_argument(
+        "--owner",
+        required=True,
+        metavar="user-id",
+        help="Owner account ID (32-char lowercase hex).",
+    )
     _add_storage_dir_arg(add_parser)
 
     list_parser = subparsers.add_parser(
@@ -82,6 +91,30 @@ def _build_parser() -> argparse.ArgumentParser:
     delete_parser.add_argument("file_id", metavar="file-id", help="32-char lowercase hex file ID.")
     _add_storage_dir_arg(delete_parser)
 
+    migrate_parser = subparsers.add_parser(
+        "migrate",
+        help="Initialize or migrate vaultnest.db to the current schema version.",
+    )
+    migrate_parser.add_argument(
+        "--owner",
+        default=None,
+        metavar="user-id",
+        help="Explicit owner account ID (32-char lowercase hex) for legacy unowned files.",
+    )
+    _add_storage_dir_arg(migrate_parser)
+
+    import_parser = subparsers.add_parser(
+        "import-legacy",
+        help="Verify and import legacy records/*.server.json entries into SQLite.",
+    )
+    import_parser.add_argument(
+        "--owner",
+        required=True,
+        metavar="user-id",
+        help="Owner account ID (32-char lowercase hex) assigned to imported files.",
+    )
+    _add_storage_dir_arg(import_parser)
+
     return parser
 
 
@@ -93,7 +126,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "add":
-            record = add_file(args.enc_file, args.meta_file, storage_dir=args.storage_dir)
+            record = add_file(
+                args.enc_file,
+                args.meta_file,
+                storage_dir=args.storage_dir,
+                owner_id=args.owner,
+            )
             print(f"Stored file ID: {record.file_id}")
             print(f"Stored size:    {record.stored_size} bytes")
             print(f"SHA-256 (.enc): {record.sha256}")
@@ -133,8 +171,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Deleted file ID: {result.file_id}")
             return 0
 
+        if args.command == "migrate":
+            db_path = db.init_db(Path(args.storage_dir), legacy_owner_id=args.owner)
+            print(f"Database ready (schema v{db.SCHEMA_VERSION}): {db_path}")
+            return 0
+
+        if args.command == "import-legacy":
+            result = import_legacy_records(args.storage_dir, owner_id=args.owner)
+            print(f"Imported:           {result.imported}")
+            print(f"Skipped duplicates: {result.skipped_duplicates}")
+            for err in result.errors:
+                print(
+                    f"Error [{err.code}] {err.name}: {err.message}",
+                    file=sys.stderr,
+                )
+            return 1 if result.errors else 0
+
         parser.error(f"Unknown command: {args.command}")
         return 2
+    except db.MigrationError as exc:
+        print(f"Error [MIGRATION_ERROR]: {exc}", file=sys.stderr)
+        return 1
     except StorageError as exc:
         print(f"Error [{exc.code}]: {exc.message}", file=sys.stderr)
         return 1

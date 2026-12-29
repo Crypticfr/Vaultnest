@@ -38,6 +38,8 @@ _STORAGE_ERROR_MAP: dict[str, tuple[int, str]] = {
     ),
     "FILE_EXISTS": (409, "Destination file already exists."),
     "FILE_TOO_LARGE": (413, "Uploaded metadata exceeds the maximum allowed size."),
+    "QUOTA_EXCEEDED": (507, "Upload would exceed account storage quota."),
+    "DB_BUSY": (503, "Storage database is temporarily busy; please retry."),
     "CORRUPT_RECORD": (500, "Stored server record is corrupted."),
     "CORRUPTED_METADATA": (500, "Stored metadata is missing or failed integrity verification."),
     "CORRUPTED_FILE": (500, "Stored encrypted file is missing or failed integrity verification."),

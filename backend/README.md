@@ -1,15 +1,15 @@
 # VaultNest Python Storage Layer (`backend/`)
 
-Opaque, server-side storage layer and CLI for VaultNest. It stores, lists, verifies, retrieves, and deletes client-encrypted `.enc` and `.meta.json` pairs **without ever decrypting anything or receiving passwords, keys, or plaintext**.
+Opaque, server-side storage layer, CLI, and FastAPI backend support for VaultNest. It stores, lists, verifies, retrieves, and deletes client-encrypted `.enc` and `.meta.json` pairs **without ever decrypting anything or receiving passwords, keys, or plaintext**.
 
-No FastAPI, database, accounts, or web UI are included yet. The core storage functions live in `vaultnest_storage/storage.py` so FastAPI can import them directly later.
+The core storage and SQLite metadata functions live in `vaultnest_storage/` (standard library only). The FastAPI auth and HTTP layer lives in `vaultnest_api/` — see [docs/API.md](docs/API.md). There is no web UI yet.
 
 ---
 
 ## Requirements
 
-- **Minimum Python version:** **Python 3.10+** (standard library only — zero third-party packages).
-- Tested on Linux. Uses POSIX atomic hard links (`os.link`) and directory `fsync`.
+- **Minimum Python version:** **Python 3.11+** (standard library only — zero third-party packages).
+- Tested on Linux. Uses POSIX atomic hard links (`os.link`), `fcntl.flock`, directory `fsync`, and built-in `sqlite3` (`vaultnest.db`, mode `0600`, WAL + `FULL` sync).
 
 ## Setup
 
@@ -26,10 +26,12 @@ All commands default to `./storage` (i.e. `backend/storage/`, which is ignored b
 
 | Command | Description |
 | --- | --- |
-| `python3 -m vaultnest_storage add <enc-file> <meta-file> [--storage-dir <dir>]` | Validate non-secret headers, copy `.enc` (1 MiB streaming buffer + inline SHA-256) and verbatim `.meta.json`, and publish the server record last. Never overwrites existing or incomplete entries. |
-| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all valid committed entries. Skips invalid or corrupt records, prints each on `stderr`, and exits non-zero if any were skipped. |
+| `python3 -m vaultnest_storage add <enc-file> <meta-file> --owner <user-id> [--storage-dir <dir>]` | Validate non-secret headers, copy `.enc` (1 MiB streaming buffer + inline SHA-256) and verbatim `.meta.json`, enforce owner quota inside a short `BEGIN IMMEDIATE` transaction, and commit the SQLite row last. Never overwrites existing or incomplete entries. |
+| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all valid committed entries in `vaultnest.db`. Skips invalid rows, prints each on `stderr`, and exits non-zero if any were skipped. |
 | `python3 -m vaultnest_storage get <file-id> --out <dir> [--storage-dir <dir>]` | Verify `.meta.json` and `.enc` sizes and SHA-256 digests, then atomically publish both into `<dir>`. Never overwrites existing output files and leaves no partial output on failure. |
-| `python3 -m vaultnest_storage delete <file-id> [--storage-dir <dir>]` | Remove the server record, `.meta.json`, and `.enc`. Also cleans up leftover incomplete files that have no server record. |
+| `python3 -m vaultnest_storage delete <file-id> [--storage-dir <dir>]` | Remove the SQLite row, `.meta.json`, and `.enc`. Also cleans up leftover incomplete files that have no DB row. |
+| `python3 -m vaultnest_storage migrate [--owner <user-id>] [--storage-dir <dir>]` | Initialize `vaultnest.db` or migrate a pre-versioned v1 DB to schema v2 (`PRAGMA user_version = 2`). Non-empty v1 DBs require explicit `--owner <user-id>`. |
+| `python3 -m vaultnest_storage import-legacy --owner <user-id> [--storage-dir <dir>]` | Verify and import legacy `records/*.server.json` entries into SQLite for `--owner`, enforcing quota atomically. Preserves original `.server.json` files. |
 
 ## Examples
 
@@ -38,7 +40,8 @@ All commands default to `./storage` (i.e. `backend/storage/`, which is ignored b
 ```bash
 python3 -m vaultnest_storage add \
   ../vault/files/<file-id>.enc \
-  ../vault/files/<file-id>.meta.json
+  ../vault/files/<file-id>.meta.json \
+  --owner <user-id>
 ```
 
 ### List stored files
@@ -72,7 +75,7 @@ The storage module does not install signal handlers (so Uvicorn can manage signa
 ```python
 from vaultnest_storage import add_file, delete_file, get_file, list_files, scan_files, StorageError
 
-record = add_file("path/to/id.enc", "path/to/id.meta.json", storage_dir="storage")
+record = add_file("path/to/id.enc", "path/to/id.meta.json", storage_dir="storage", owner_id="<user-id>")
 records = list_files(storage_dir="storage")        # skips invalid/corrupt records
 records, errors = scan_files(storage_dir="storage") # also returns skipped RecordError items
 result = get_file(record.file_id, "out_dir", storage_dir="storage")
@@ -129,10 +132,17 @@ The TypeScript CLI (`dist/src/cli/index.js`) always reads from `./vault` relativ
 
    Both SHA-256 checksums should match identically.
 
-## Running the Tests
+## Running Tests & Benchmarks
 
-From `backend/`:
+From the repository root:
 
 ```bash
-python3 -m unittest discover -s tests -v
+# Backend unit & regression tests (with ResourceWarning detection)
+backend/.venv/bin/python3 -B -W error::ResourceWarning -m unittest discover -s backend/tests -v
+
+# Real TypeScript-crypto <-> FastAPI end-to-end integration tests (after npm run build)
+node --test backend/tests/integration_e2e.mjs
+
+# Optional CPU, memory, throughput, SQLite & client-crypto benchmark
+backend/.venv/bin/python3 -B backend/bench.py --max-upload-mib 100 --runs 2
 ```
