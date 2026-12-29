@@ -237,7 +237,7 @@ def connect(storage_dir: Path) -> sqlite3.Connection:
     Uses SQLite URI mode=rw so an uninitialized path fails cleanly instead of
     silently creating an empty world-readable file.
     """
-    db_path = (storage_dir / "vaultnest.db").resolve()
+    db_path = Path(os.path.abspath(storage_dir / "vaultnest.db"))
     conn = sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True, timeout=5.0)
     try:
         conn.row_factory = sqlite3.Row  # lets you write row["file_id"]

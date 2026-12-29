@@ -17,6 +17,7 @@ DEFAULT_ALLOW_SIGNUP = False
 DEFAULT_SECURE_COOKIE = False
 DEFAULT_LOGIN_RATE_LIMIT = 5                        # per IP+username per minute
 DEFAULT_IP_RATE_LIMIT = 20                          # per IP per minute
+DEFAULT_MAX_CONCURRENT_AUTH = 2                     # bounds Argon2id RAM (~128 MiB max)
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -48,7 +49,7 @@ def _parse_positive_int_env(name: str, default: int) -> int:
 class ApiSettings:
     """Runtime settings for the local-only VaultNest storage API.
 
-    The API always binds to 127.0.0.1 until authentication exists.
+    Always binds to 127.0.0.1 (place behind a reverse proxy/HTTPS for LAN/VPN access).
     """
 
     storage_dir: Path = DEFAULT_STORAGE_DIR
@@ -60,6 +61,7 @@ class ApiSettings:
     default_quota_bytes: int = DEFAULT_QUOTA_BYTES
     login_rate_limit: int = DEFAULT_LOGIN_RATE_LIMIT
     ip_rate_limit: int = DEFAULT_IP_RATE_LIMIT
+    max_concurrent_auth: int = DEFAULT_MAX_CONCURRENT_AUTH
 
     def __post_init__(self) -> None:
         if not (1 <= self.port <= 65535):
@@ -78,6 +80,8 @@ class ApiSettings:
             )
         if self.login_rate_limit < 1 or self.ip_rate_limit < 1:
             raise ValueError("Rate limits must be positive.")
+        if self.max_concurrent_auth < 1:
+            raise ValueError("max_concurrent_auth must be positive.")
 
     @classmethod
     def from_env(cls) -> ApiSettings:

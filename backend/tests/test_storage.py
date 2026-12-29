@@ -643,8 +643,9 @@ class VaultNestStorageTests(unittest.TestCase):
         with mock.patch.object(storage, "fsync_dir", wraps=atomic.fsync_dir) as spy_storage, \
              mock.patch.object(atomic, "fsync_dir", wraps=atomic.fsync_dir) as spy_atomic:
             add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
-            synced_add = [c.args[0] for c in spy_atomic.call_args_list]
-            self.assertIn(paths.files_dir, synced_add)
+            synced_add = [c.args[0] for c in spy_storage.call_args_list]
+            self.assertEqual(synced_add, [paths.files_dir])
+            self.assertEqual(spy_atomic.call_count, 0)
 
             spy_storage.reset_mock()
             spy_atomic.reset_mock()
@@ -1264,6 +1265,176 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         self.assertEqual(res2.skipped_duplicates, 1)
         self.assertEqual(len(res2.errors), 1)
         self.assertTrue((paths.records_dir / f"{good_id}.server.json").exists())
+
+    def test_concurrent_uploads_different_users_and_same_user_within_quota(self) -> None:
+        import io
+        import threading
+
+        bob = create_test_owner(self.storage_dir, username="bob_concurrent")
+        alice_ids = [secrets.token_hex(16) for _ in range(3)]
+        bob_ids = [secrets.token_hex(16) for _ in range(3)]
+        barrier = threading.Barrier(6, timeout=10.0)
+        errors: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def _upload(owner: str, fid: str) -> None:
+            enc = make_enc_container(fid, payload=b"c" * 2048)
+            meta = make_meta_bytes(fid)
+            try:
+                barrier.wait()
+                add_file_stream(io.BytesIO(enc), meta, storage_dir=self.storage_dir, owner_id=owner)
+            except BaseException as exc:
+                with err_lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_upload, args=(self.owner_id, fid)) for fid in alice_ids
+        ] + [
+            threading.Thread(target=_upload, args=(bob, fid)) for fid in bob_ids
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            self.assertFalse(t.is_alive(), "concurrent upload thread hung")
+
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            sorted(r.file_id for r in list_files(self.storage_dir, owner_id=self.owner_id)),
+            sorted(alice_ids),
+        )
+        self.assertEqual(
+            sorted(r.file_id for r in list_files(self.storage_dir, owner_id=bob)),
+            sorted(bob_ids),
+        )
+
+    def test_commit_failure_fs_publish_failure_lock_timeout_and_post_commit_exception(self) -> None:
+        import io
+        from contextlib import contextmanager
+
+        paths = get_storage_paths(self.storage_dir)
+
+        # 1. Transaction commit failure -> rolls back DB row AND published files.
+        fid_commit = secrets.token_hex(16)
+        enc_commit = make_enc_container(fid_commit)
+        meta_commit = make_meta_bytes(fid_commit)
+
+        @contextmanager
+        def failing_commit_tx(conn: sqlite3.Connection):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                raise sqlite3.OperationalError("simulated disk full during COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+        with mock.patch.object(db, "write_transaction", side_effect=failing_commit_tx):
+            with self.assertRaises(sqlite3.OperationalError):
+                add_file_stream(
+                    io.BytesIO(enc_commit),
+                    meta_commit,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+        self.assertFalse((paths.files_dir / f"{fid_commit}.enc").exists())
+        self.assertFalse((paths.files_dir / f"{fid_commit}.meta.json").exists())
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+        self.assertEqual(list_files(self.storage_dir, owner_id=self.owner_id), [])
+
+        # 2. Filesystem publish failure (.meta.json fails after .enc published) -> full rollback.
+        fid_fs = secrets.token_hex(16)
+        enc_fs = make_enc_container(fid_fs)
+        meta_fs = make_meta_bytes(fid_fs)
+        with mock.patch.object(
+            storage, "write_new_bytes_atomic", side_effect=OSError("simulated ENOSPC on meta")
+        ):
+            with self.assertRaises(OSError):
+                add_file_stream(
+                    io.BytesIO(enc_fs),
+                    meta_fs,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+        self.assertFalse((paths.files_dir / f"{fid_fs}.enc").exists())
+        self.assertFalse((paths.files_dir / f"{fid_fs}.meta.json").exists())
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+        self.assertEqual(list_files(self.storage_dir, owner_id=self.owner_id), [])
+
+        # 3. Database lock timeout -> raises StorageError("DB_BUSY"), no leftover files.
+        fid_lock = secrets.token_hex(16)
+        enc_lock = make_enc_container(fid_lock)
+        meta_lock = make_meta_bytes(fid_lock)
+        with mock.patch.object(
+            db, "write_transaction", side_effect=sqlite3.OperationalError("database is locked")
+        ):
+            with self.assertRaises(StorageError) as ctx:
+                add_file_stream(
+                    io.BytesIO(enc_lock),
+                    meta_lock,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+        self.assertEqual(ctx.exception.code, "DB_BUSY")
+        self.assertFalse((paths.files_dir / f"{fid_lock}.enc").exists())
+        self.assertFalse((paths.files_dir / f"{fid_lock}.meta.json").exists())
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+
+        # 4. Real SQLite lock contention timeout against another open write transaction.
+        real_connect = db.connect
+
+        def short_timeout_connect(storage_dir: Path) -> sqlite3.Connection:
+            db_path = Path(os.path.abspath(storage_dir / "vaultnest.db"))
+            c = sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True, timeout=0.05)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA foreign_keys = ON;")
+            c.execute("PRAGMA synchronous = FULL;")
+            return c
+
+        blocker = real_connect(self.storage_dir)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(db, "connect", side_effect=short_timeout_connect):
+                with self.assertRaises(StorageError) as ctx:
+                    add_file_stream(
+                        io.BytesIO(enc_lock),
+                        meta_lock,
+                        storage_dir=self.storage_dir,
+                        owner_id=self.owner_id,
+                    )
+            self.assertEqual(ctx.exception.code, "DB_BUSY")
+        finally:
+            blocker.rollback()
+            blocker.close()
+        self.assertFalse((paths.files_dir / f"{fid_lock}.enc").exists())
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+
+        # 5. Exception AFTER successful DB commit must NOT roll back committed files.
+        fid_after = secrets.token_hex(16)
+        enc_after = make_enc_container(fid_after)
+        meta_after = make_meta_bytes(fid_after)
+        real_tx = db.write_transaction
+
+        @contextmanager
+        def raise_after_commit_tx(conn: sqlite3.Connection):
+            with real_tx(conn):
+                yield
+            raise RuntimeError("simulated post-commit error")
+
+        with mock.patch.object(db, "write_transaction", side_effect=raise_after_commit_tx):
+            with self.assertRaises(RuntimeError):
+                add_file_stream(
+                    io.BytesIO(enc_after),
+                    meta_after,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+        # DB commit succeeded before the exception, so DB row AND both files MUST remain.
+        with closing(real_connect(self.storage_dir)) as check:
+            self.assertIsNotNone(db.find_file(check, fid_after, owner_id=self.owner_id))
+        self.assertTrue((paths.files_dir / f"{fid_after}.enc").exists())
+        self.assertTrue((paths.files_dir / f"{fid_after}.meta.json").exists())
 
 
 if __name__ == "__main__":

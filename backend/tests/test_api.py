@@ -744,6 +744,23 @@ class VaultNestApiTests(unittest.TestCase):
 
         self._assert_no_tmp_files()
 
+    def test_db_busy_maps_to_503(self) -> None:
+        from unittest import mock
+
+        with mock.patch(
+            "vaultnest_api.app.handle_streaming_upload",
+            side_effect=db_busy_storage_error(),
+        ):
+            _, _, _, resp = self._upload()
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"]["code"], "DB_BUSY")
+
+
+def db_busy_storage_error():
+    from vaultnest_storage import StorageError
+
+    return StorageError("DB_BUSY", "Database is temporarily busy; please retry.")
+
 
 if __name__ == "__main__":
     unittest.main()

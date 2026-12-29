@@ -118,6 +118,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     ip_limiter = RateLimiter(max_events=cfg.ip_rate_limit, window_seconds=60.0)
     login_limiter = RateLimiter(max_events=cfg.login_rate_limit, window_seconds=60.0)
+    # Caps simultaneous Argon2id operations so bursts cannot spike RAM on low-end
+    # hardware (each Argon2id hash uses ~64 MiB) or starve file I/O worker threads.
+    auth_semaphore = asyncio.Semaphore(cfg.max_concurrent_auth)
 
     # Pure ASGI middleware enforcing loopback Host headers and exact-origin POST/DELETE.
     app.add_middleware(LocalSecurityMiddleware)
@@ -129,8 +132,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     @app.exception_handler(StorageError)
     async def _handle_storage_error(_request: Request, exc: StorageError) -> JSONResponse:
         api_err = storage_error_to_api_error(exc)
-        if api_err.status_code >= 500:
+        if api_err.status_code in (500, 503):
             logger.error("Storage error [%s]: %s", exc.code, exc.message)
+        elif api_err.status_code == 507:
+            logger.info("Storage quota exceeded [%s]", exc.code)
         return error_response(api_err.status_code, api_err.code, api_err.message)
 
     @app.exception_handler(Exception)
@@ -147,13 +152,14 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         ip = _client_ip(request)
         _check_rate_limit(ip_limiter, f"reg:{ip}")
         payload = await _read_auth_json(request)
-        raw_token, body = await asyncio.to_thread(
-            register_user,
-            cfg.storage_dir,
-            payload,
-            default_quota_bytes=cfg.default_quota_bytes,
-            session_ttl_seconds=cfg.session_ttl_seconds,
-        )
+        async with auth_semaphore:
+            raw_token, body = await asyncio.to_thread(
+                register_user,
+                cfg.storage_dir,
+                payload,
+                default_quota_bytes=cfg.default_quota_bytes,
+                session_ttl_seconds=cfg.session_ttl_seconds,
+            )
         response = JSONResponse(
             status_code=201,
             content=body,
@@ -183,12 +189,13 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         user_key = raw_user.strip().lower() if isinstance(raw_user, str) else ""
         _check_rate_limit(login_limiter, f"{ip}:{user_key}")
 
-        raw_token, body = await asyncio.to_thread(
-            login_user,
-            cfg.storage_dir,
-            payload,
-            session_ttl_seconds=cfg.session_ttl_seconds,
-        )
+        async with auth_semaphore:
+            raw_token, body = await asyncio.to_thread(
+                login_user,
+                cfg.storage_dir,
+                payload,
+                session_ttl_seconds=cfg.session_ttl_seconds,
+            )
         response = JSONResponse(
             status_code=200,
             content=body,

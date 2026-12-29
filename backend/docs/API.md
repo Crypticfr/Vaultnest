@@ -2,7 +2,7 @@
 
 Minimal FastAPI layer over `vaultnest_storage` for storing, listing, verifying, downloading, and deleting opaque client-encrypted `.enc` and `.meta.json` pairs.
 
-**Security boundary:** The server never decrypts anything and never receives passwords, keys, or plaintext. There are no accounts, database, or web UI yet.
+**Security boundary:** The server never decrypts anything and never receives passwords, `wrapKey`, `masterKey`, recovery keys, file keys, or plaintext. SQLite stores only user auth verifiers (salted Argon2id of client `authKey`), hashed session tokens (`SHA-256`), opaque wrapped keys, and file integrity metadata. There is no web UI yet.
 
 ---
 
@@ -60,7 +60,7 @@ The server binds only to `127.0.0.1` and does **not** install custom signal hand
 
 ---
 
-## 4. Security Model (Pre-Auth Local Mode)
+## 4. Security Model (Local / Reverse-Proxy Mode)
 
 1. **Loopback bind only:** The server always binds strictly to `127.0.0.1` (there is no host configuration option until authentication exists).
 2. **Localhost `Host` header check:** Accepts only `localhost`, `127.0.0.1`, or `[::1]` (with optional valid port). Missing, duplicate, or external `Host` headers receive `400 Bad Request`.
@@ -194,6 +194,7 @@ Response (`200 OK`):
 | `DUPLICATE_FILE`, `INCOMPLETE_ENTRY`, `FILE_EXISTS` | `409 Conflict` |
 | `FILE_TOO_LARGE` | `413 Payload Too Large` |
 | `QUOTA_EXCEEDED` | `507 Insufficient Storage` |
+| `DB_BUSY` | `503 Service Unavailable` |
 | `CORRUPT_RECORD`, `CORRUPTED_METADATA`, `CORRUPTED_FILE`, `HARDLINK_UNSUPPORTED`, `WRITE_FAILED`, `IO_ERROR` | `500 Internal Server Error` |
 
 API-level errors:
@@ -214,6 +215,8 @@ API-level errors:
 - **Single-pass download hashing:** `iter_verified_enc_chunks()` uses one reused `1 MiB` `bytearray`/`memoryview` buffer, hashes inline, aborts immediately if a file exceeds `storedSize`, and holds back only the single final chunk until SHA-256 passes.
 - **Pure ASGI security middleware:** Avoids `BaseHTTPMiddleware` stream wrapping overhead on uploads and downloads.
 - **Normal `def` handlers:** `GET /files`, `GET /files/{id}`, `GET /files/{id}/meta`, and `DELETE /files/{id}` run in FastAPI's threadpool. `POST /files` is `async def` solely to iterate `request.stream()`, offloading all blocking disk calls via `asyncio.to_thread()`.
+- **Bounded Argon2id concurrency:** `create_app()` guards `register_user` and `login_user` with `asyncio.Semaphore(max_concurrent_auth)` (default `2`, ~`128 MiB` peak Argon2id RAM) so bursts cannot starve worker threads or exhaust RAM on low-end hardware. `login_user()` also closes SQLite before running Argon2id verification.
+- **No blocking DB calls in async callbacks:** `upload.py` defers the fast-fail duplicate check after parsing `meta` to `asyncio.to_thread()`.
 - **No busy loops, no polling, no removed safety checks.**
 
 ---
@@ -268,10 +271,20 @@ API-level errors:
 
 ---
 
-## 9. Running Tests
+## 9. Running Tests & Benchmarks
 
-From `backend/` (with `.venv` activated):
+From the repository root (with `backend/.venv` installed):
 
 ```bash
-python3 -B -W error -m unittest discover -s tests -v
+# Unit & regression tests with ResourceWarning detection
+backend/.venv/bin/python3 -B -W error::ResourceWarning -m unittest discover -s backend/tests -v
+
+# Real TypeScript-crypto <-> FastAPI end-to-end integration tests
+npm run build
+node --test backend/tests/integration_e2e.mjs
+
+# Optional CPU, memory, latency & contention benchmark
+backend/.venv/bin/python3 -B backend/bench.py --max-upload-mib 100 --runs 2
 ```
+
+> **Note:** The software has not undergone an independent security audit and is not claimed production-ready. Always place behind HTTPS (e.g., Caddy or Tailscale) and set `VAULTNEST_SECURE_COOKIE=true` outside localhost.

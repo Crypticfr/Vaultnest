@@ -105,12 +105,17 @@ os.link(tmp_path, dest_path)  ->  os.unlink(tmp_path)  ->  fsync_dir(dest_dir)
 Files are published in strict order inside `file_id_lock` and a short SQLite `BEGIN IMMEDIATE` transaction:
 
 1. Re-check duplicates, verify owner, and verify `used_bytes + stored_size + meta_size <= quota_bytes`
-2. Publish `files/<fileId>.enc`
-3. Publish `files/<fileId>.meta.json`
-4. `INSERT` into `vaultnest.db` (`files` table) and `COMMIT` (commit point)
+2. Publish `files/<fileId>.enc` (`sync_dir=False`)
+3. Publish `files/<fileId>.meta.json` (`sync_dir=False`)
+4. Single `fsync_dir(files/)` covering both published directory entries
+5. `INSERT` into `vaultnest.db` (`files` table, `autocommit=False`) and `COMMIT` (commit point)
 
-- `files/` is `fsync`ed after publishing `.enc` and `.meta.json`, and SQLite commits with `PRAGMA synchronous=FULL;` so changes survive sudden power loss on POSIX filesystems.
-- If any step fails (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), `db.write_transaction` rolls back the uncommitted DB insert, any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync` — all while holding `file_id_lock`.
+- Network streaming finishes completely **before** acquiring `file_id_lock` or `BEGIN IMMEDIATE`.
+- Batching both directory entries into a single `fsync_dir(files/)` halves fsync overhead inside the write transaction while keeping full POSIX durability (`PRAGMA synchronous=FULL;`).
+- If any step fails before `COMMIT` (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), `db.write_transaction` rolls back the uncommitted DB insert, any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync` — all while holding `file_id_lock`.
+- If an exception fires *after* a successful `COMMIT`, the `committed = True` guard and a fallback `db.find_file()` check ensure already-committed `.enc` and `.meta.json` files are **never** rolled back.
+- Lock timeout (`database is locked` / `busy`) raises `StorageError("DB_BUSY")` (`503 Service Unavailable` in the API) without leaving temp or published files.
+- **Why keep `BEGIN IMMEDIATE` across local publish + insert:** Splitting them would risk orphan committed rows visible to `list_files()` or require a two-phase `pending` DB state and crash reaper. On the development SSD, 4 concurrent users committing simultaneously measured `5.78 ms` median vs `5.73 ms` sequential — negligible contention compared to the simplicity and safety gained.
 - Lock ordering invariant: always `file_id_lock` first, then SQLite write lock (`BEGIN IMMEDIATE`), preventing lock-order deadlocks.
 - Because the SQLite row is committed last, an interrupted or failed `add` never appears in `list`.
 - `list_files()` / `scan_files()` query only the `files` table in `vaultnest.db` (preserving SQL `ORDER BY uploaded_at, file_id` without re-sorting in Python), skip invalid rows (e.g., from a corrupted or pre-CHECK database) so one bad row cannot break the whole listing, and return valid records. `scan_files()` returns `(records, errors)` so callers such as the CLI can report each skipped entry on `stderr` and exit non-zero.
@@ -174,6 +179,7 @@ Removes in reverse commit order: SQLite row in `vaultnest.db`, then `files/<file
 | `CORRUPTED_METADATA` | Stored `.meta.json` is missing or failed size/SHA-256 verification. |
 | `CORRUPTED_FILE` | Stored `.enc` is missing or failed size/SHA-256 verification. |
 | `QUOTA_EXCEEDED` | Upload or legacy import would exceed the owner's `quota_bytes`. |
+| `DB_BUSY` | SQLite write lock timed out (`database is locked` / `busy`). |
 | `INVALID_OUTPUT_DIR` | `--out` exists and is not a directory. |
 | `HARDLINK_UNSUPPORTED` | Filesystem does not support atomic `os.link()`. |
 | `WRITE_FAILED` | Write call made zero progress. |

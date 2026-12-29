@@ -41,7 +41,6 @@ from .errors import ApiError
 
 SESSION_COOKIE_NAME = "vn_session"
 USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,64}\Z")
-HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 AUTH_KEY_BYTES = 32
 SALT_BYTES = 16
@@ -349,16 +348,20 @@ def login_user(
     username = normalize_username(payload.get("username"))
     auth_key = decode_base64_exact(payload.get("authKey"), AUTH_KEY_BYTES, "authKey")
 
+    # Look up the user first and close the connection before Argon2id CPU work
+    # so we do not hold a SQLite fd or WAL read snapshot during hashing.
     with closing(db.connect(storage_dir)) as conn:
         row = db.find_user_by_username(conn, username)
-        if row is None:
-            # Dummy Argon2id check keeps timing closer to real-user verification.
-            verify_auth_key(_DUMMY_VERIFIER, auth_key)
-            raise ApiError(401, "INVALID_CREDENTIALS", "Invalid username or credentials.")
 
-        if not verify_auth_key(row["auth_verifier"], auth_key):
-            raise ApiError(401, "INVALID_CREDENTIALS", "Invalid username or credentials.")
+    if row is None:
+        # Dummy Argon2id check keeps timing closer to real-user verification.
+        verify_auth_key(_DUMMY_VERIFIER, auth_key)
+        raise ApiError(401, "INVALID_CREDENTIALS", "Invalid username or credentials.")
 
+    if not verify_auth_key(row["auth_verifier"], auth_key):
+        raise ApiError(401, "INVALID_CREDENTIALS", "Invalid username or credentials.")
+
+    with closing(db.connect(storage_dir)) as conn:
         raw_token = create_session_record(conn, row["user_id"], session_ttl_seconds)
         used_bytes = db.get_user_used_bytes(conn, row["user_id"])
 

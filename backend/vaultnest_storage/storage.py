@@ -52,9 +52,6 @@ DEFAULT_STORAGE_DIR = Path("storage")
 RECORD_SUFFIX = ".server.json"
 META_SUFFIX = ".meta.json"
 ENC_SUFFIX = ".enc"
-# Fixed 256-bucket lock pool (00.lock..ff.lock) avoids both unbounded lock-file
-# pile-up and the POSIX unlink/inode race of per-ID removable lock files.
-LOCK_BUCKET_COUNT = 256
 
 
 @dataclass(frozen=True)
@@ -177,10 +174,6 @@ def _meta_path(paths: StoragePaths, file_id: str) -> Path:
     return paths.files_dir / f"{validate_file_id(file_id)}{META_SUFFIX}"
 
 
-def _record_path(paths: StoragePaths, file_id: str) -> Path:
-    return paths.records_dir / f"{validate_file_id(file_id)}{RECORD_SUFFIX}"
-
-
 def _utc_now_iso() -> str:
     """Return a UTC ISO-8601 timestamp ending in 'Z'."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -260,6 +253,7 @@ def commit_staged_enc(
 
     published: list[Path] = []
     enc_handed_off = False
+    committed = False
     try:
         # Hold the per-file-ID bucket lock across duplicate re-check, quota check,
         # publish, DB insert, and any rollback so a concurrent delete cannot interleave.
@@ -272,85 +266,113 @@ def commit_staged_enc(
                     # inside a short SQLite BEGIN IMMEDIATE write transaction so
                     # concurrent uploads for different files cannot exceed quota.
                     # This transaction is never held during network streaming.
-                    with db.write_transaction(conn):
-                        _raise_existing_entry_error(paths, file_id, conn=conn)
+                    try:
+                        with db.write_transaction(conn):
+                            _raise_existing_entry_error(paths, file_id, conn=conn)
 
-                        owner_row = db.find_user_by_id(conn, valid_owner)
-                        if owner_row is None:
-                            raise StorageError("FILE_NOT_FOUND", "Owner account not found.")
+                            owner_row = db.find_user_by_id(conn, valid_owner)
+                            if owner_row is None:
+                                raise StorageError("FILE_NOT_FOUND", "Owner account not found.")
 
-                        used_bytes = db.get_user_used_bytes(conn, valid_owner)
-                        if used_bytes + stored_size + meta_size > int(owner_row["quota_bytes"]):
-                            raise StorageError(
-                                "QUOTA_EXCEEDED",
-                                "Upload would exceed account storage quota.",
-                            )
-
-                        try:
-                            publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
-                        except StorageError as exc:
-                            if exc.code == "FILE_EXISTS":
-                                _raise_existing_entry_error(paths, file_id, conn=conn)
-                            raise
-                        enc_handed_off = True
-                        published.append(dest_enc)
-
-                        # Write the client's exact .meta.json bytes (never re-serialized) so
-                        # formatting, key order, and opaque fields remain bit-for-bit intact.
-                        try:
-                            write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=True)
-                        except StorageError as exc:
-                            if exc.code == "FILE_EXISTS":
-                                _raise_existing_entry_error(paths, file_id, conn=conn)
-                            raise
-                        published.append(dest_meta)
-
-                        record = ServerRecord(
-                            file_id=file_id,
-                            stored_size=stored_size,
-                            sha256=enc_sha256,
-                            meta_size=meta_size,
-                            meta_sha256=meta_sha256,
-                            uploaded_at=_utc_now_iso(),
-                        )
-
-                        # Insert inside the same BEGIN IMMEDIATE transaction and commit
-                        # LAST so readers never see a DB row before both files exist.
-                        try:
-                            db.insert_file(
-                                conn,
-                                record.file_id,
-                                valid_owner,
-                                record.stored_size,
-                                record.sha256,
-                                record.meta_size,
-                                record.meta_sha256,
-                                record.uploaded_at,
-                                autocommit=False,
-                            )
-                        except sqlite3.IntegrityError as exc:
-                            if db.find_file(conn, file_id) is not None:
+                            used_bytes = db.get_user_used_bytes(conn, valid_owner)
+                            if used_bytes + stored_size + meta_size > int(owner_row["quota_bytes"]):
                                 raise StorageError(
-                                    "DUPLICATE_FILE",
-                                    f"File ID {file_id} is already stored; refusing to overwrite.",
-                                ) from None
-                            raise StorageError(
-                                "CORRUPT_RECORD",
-                                f"Database rejected record for file ID {file_id}: {exc}",
-                            ) from exc
+                                    "QUOTA_EXCEEDED",
+                                    "Upload would exceed account storage quota.",
+                                )
 
+                            try:
+                                publish_new_file_no_overwrite(
+                                    tmp_enc_path, dest_enc, sync_dir=False
+                                )
+                            except StorageError as exc:
+                                if exc.code == "FILE_EXISTS":
+                                    _raise_existing_entry_error(paths, file_id, conn=conn)
+                                raise
+                            enc_handed_off = True
+                            published.append(dest_enc)
+
+                            # Write the client's exact .meta.json bytes (never re-serialized) so
+                            # formatting, key order, and opaque fields remain bit-for-bit intact.
+                            try:
+                                write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=False)
+                            except StorageError as exc:
+                                if exc.code == "FILE_EXISTS":
+                                    _raise_existing_entry_error(paths, file_id, conn=conn)
+                                raise
+                            published.append(dest_meta)
+
+                            # One fsync covers both newly published entries in files/ before COMMIT.
+                            fsync_dir(paths.files_dir)
+
+                            record = ServerRecord(
+                                file_id=file_id,
+                                stored_size=stored_size,
+                                sha256=enc_sha256,
+                                meta_size=meta_size,
+                                meta_sha256=meta_sha256,
+                                uploaded_at=_utc_now_iso(),
+                            )
+
+                            # Insert inside the same BEGIN IMMEDIATE transaction and commit
+                            # LAST so readers never see a DB row before both files exist.
+                            try:
+                                db.insert_file(
+                                    conn,
+                                    record.file_id,
+                                    valid_owner,
+                                    record.stored_size,
+                                    record.sha256,
+                                    record.meta_size,
+                                    record.meta_sha256,
+                                    record.uploaded_at,
+                                    autocommit=False,
+                                )
+                            except sqlite3.IntegrityError as exc:
+                                if db.find_file(conn, file_id) is not None:
+                                    raise StorageError(
+                                        "DUPLICATE_FILE",
+                                        f"File ID {file_id} is already stored; refusing to overwrite.",
+                                    ) from None
+                                raise StorageError(
+                                    "CORRUPT_RECORD",
+                                    f"Database rejected record for file ID {file_id}: {exc}",
+                                ) from exc
+                    except sqlite3.OperationalError as exc:
+                        msg = str(exc).lower()
+                        if "locked" in msg or "busy" in msg:
+                            raise StorageError(
+                                "DB_BUSY",
+                                "Database is temporarily busy; please retry.",
+                            ) from exc
+                        raise
+
+                    # Mark committed immediately so an exception occurring after a
+                    # successful DB commit never deletes the already-committed files.
+                    committed = True
                     return record
                 except BaseException:
                     # write_transaction already rolled back any uncommitted DB insert.
                     # Keep file_id_lock held through temp cleanup and file rollback.
-                    if not enc_handed_off:
-                        cleanup_temp_file(tmp_enc_path)
-                    if published:
-                        _rollback_published(published)
+                    # Double-check SQLite before deleting published files in case an
+                    # exception (e.g. SystemExit) struck right after conn.commit().
+                    if not committed:
+                        if not enc_handed_off:
+                            cleanup_temp_file(tmp_enc_path)
+                        if published:
+                            still_committed = False
+                            try:
+                                still_committed = (
+                                    db.find_file(conn, file_id, owner_id=valid_owner) is not None
+                                )
+                            except sqlite3.Error:
+                                pass
+                            if not still_committed:
+                                _rollback_published(published)
                     raise
     except BaseException:
         # Handles errors before entering the lock (e.g., lock open failure).
-        if not enc_handed_off:
+        if not committed and not enc_handed_off:
             cleanup_temp_file(tmp_enc_path)
         raise
 
@@ -940,45 +962,44 @@ def import_legacy_records(
         if db.find_user_by_id(conn, valid_owner) is None:
             raise StorageError("FILE_NOT_FOUND", f"Owner account {valid_owner} not found.")
 
-    if not paths.records_dir.exists():
-        return ImportResult(imported=0, skipped_duplicates=0, errors=[])
+        if not paths.records_dir.exists():
+            return ImportResult(imported=0, skipped_duplicates=0, errors=[])
 
-    imported = 0
-    skipped_duplicates = 0
-    errors: list[RecordError] = []
-    buf = bytearray(BUFFER_SIZE)
-    view = memoryview(buf)
+        imported = 0
+        skipped_duplicates = 0
+        errors: list[RecordError] = []
+        buf = bytearray(BUFFER_SIZE)
+        view = memoryview(buf)
 
-    with os.scandir(paths.records_dir) as it:
-        entries = sorted(
-            (entry for entry in it if entry.name.endswith(RECORD_SUFFIX)),
-            key=lambda e: e.name,
-        )
-
-    for entry in entries:
-        stem = entry.name[: -len(RECORD_SUFFIX)]
-        try:
-            file_id = validate_file_id(stem)
-            raw_record = read_regular_file_bounded(
-                Path(entry.path), MAX_SERVER_RECORD_BYTES, f"legacy record {entry.name}"
+        with os.scandir(paths.records_dir) as it:
+            entries = sorted(
+                (entry for entry in it if entry.name.endswith(RECORD_SUFFIX)),
+                key=lambda e: e.name,
             )
-            record = validate_server_record(raw_record, expected_file_id=file_id)
 
-            # Verify stored .meta.json and .enc integrity before importing.
-            _read_verified_metadata_bytes(record, _meta_path(paths, file_id))
-            actual_size, actual_sha256 = _hash_enc_file_streaming(
-                _enc_path(paths, file_id), buf, view, file_id
-            )
-            if actual_size != record.stored_size or not hmac.compare_digest(
-                actual_sha256, record.sha256
-            ):
-                raise StorageError(
-                    "CORRUPTED_FILE",
-                    f"Integrity check failed for encrypted file ID {file_id}.",
+        for entry in entries:
+            stem = entry.name[: -len(RECORD_SUFFIX)]
+            try:
+                file_id = validate_file_id(stem)
+                raw_record = read_regular_file_bounded(
+                    Path(entry.path), MAX_SERVER_RECORD_BYTES, f"legacy record {entry.name}"
                 )
+                record = validate_server_record(raw_record, expected_file_id=file_id)
 
-            with file_id_lock(paths, file_id):
-                with closing(db.connect(paths.root_dir)) as conn:
+                # Verify stored .meta.json and .enc integrity before importing.
+                _read_verified_metadata_bytes(record, _meta_path(paths, file_id))
+                actual_size, actual_sha256 = _hash_enc_file_streaming(
+                    _enc_path(paths, file_id), buf, view, file_id
+                )
+                if actual_size != record.stored_size or not hmac.compare_digest(
+                    actual_sha256, record.sha256
+                ):
+                    raise StorageError(
+                        "CORRUPTED_FILE",
+                        f"Integrity check failed for encrypted file ID {file_id}.",
+                    )
+
+                with file_id_lock(paths, file_id):
                     with db.write_transaction(conn):
                         if db.find_file(conn, file_id) is not None:
                             skipped_duplicates += 1
@@ -1005,9 +1026,9 @@ def import_legacy_records(
                             record.uploaded_at,
                             autocommit=False,
                         )
-            imported += 1
-        except StorageError as exc:
-            errors.append(RecordError(name=entry.name, code=exc.code, message=exc.message))
+                imported += 1
+            except StorageError as exc:
+                errors.append(RecordError(name=entry.name, code=exc.code, message=exc.message))
 
     errors.sort(key=lambda err: err.name)
     return ImportResult(imported=imported, skipped_duplicates=skipped_duplicates, errors=errors)
