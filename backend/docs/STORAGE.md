@@ -17,30 +17,41 @@ storage/
 ├── files/
 │   ├── <fileId>.enc            # Exact client binary container (copied verbatim in 1 MiB chunks)
 │   └── <fileId>.meta.json      # Exact client metadata JSON (copied verbatim, <= 64 KiB)
-└── records/
-    └── <fileId>.server.json    # Server-only integrity and bookkeeping record
+└── vaultnest.db                # SQLite metadata database (mode 0600, WAL mode, FULL sync)
+    ├── vaultnest.db-wal        # Write-ahead log sidecar (mode 0600, created by SQLite)
+    └── vaultnest.db-shm        # Shared-memory index sidecar (mode 0600, created by SQLite)
 ```
 
 All directories are created with mode `0o700`. Active temporary files are created inside their target directory as `.<32-random-hex>.tmp` with mode `0o600` (`O_CREAT | O_EXCL`).
 
-### Why `records/` is separate from `files/`
+### Why server metadata is separate from `files/`
 1. Client metadata (`<fileId>.meta.json`) is stored **bit-for-bit intact** — never re-serialized or augmented with server fields.
-2. `list_files()` scans only `records/*.server.json`, so uncommitted `.enc`/`.meta.json` pairs left by a crash or stale `.tmp` files never appear in listings.
+2. `list_files()` / `scan_files()` query only the `files` table in `vaultnest.db`, so uncommitted `.enc`/`.meta.json` pairs left by a crash or stale `.tmp` files never appear in listings.
+
+*(Legacy `records/*.server.json` helpers remain in the codebase temporarily until a one-time importer migrates existing records into SQLite.)*
 
 ---
 
-## 2. Server Record Format (`records/<fileId>.server.json`)
+## 2. Server Record Format (`vaultnest.db` → `files` table)
 
-```json
-{
-  "fileId": "0123456789abcdef0123456789abcdef",
-  "storedSize": 4194374,
-  "sha256": "<64 lowercase hex chars: SHA-256 of .enc>",
-  "metaSize": 392,
-  "metaSha256": "<64 lowercase hex chars: SHA-256 of .meta.json>",
-  "uploadedAt": "2026-12-24T12:00:00.123456Z"
-}
+```sql
+CREATE TABLE IF NOT EXISTS files (
+    file_id     TEXT PRIMARY KEY CHECK (length(file_id) = 32 AND file_id NOT GLOB '*[^0-9a-f]*'),
+    stored_size INTEGER NOT NULL CHECK (stored_size > 0),
+    sha256      TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    meta_size   INTEGER NOT NULL CHECK (meta_size > 0),
+    meta_sha256 TEXT NOT NULL CHECK (length(meta_sha256) = 64 AND meta_sha256 NOT GLOB '*[^0-9a-f]*'),
+    uploaded_at TEXT NOT NULL
+) STRICT;
 ```
+
+Database settings in `vaultnest_storage/db.py`:
+- File permissions: `0o600` (pre-created with `O_CREAT | O_RDWR | O_NOFOLLOW` + `fchmod`, and sidecar `-wal`/`-shm` files chmodded to `0o600`).
+- `timeout=5.0` so concurrent writers on different lock buckets wait in SQLite without Python busy-loops.
+- `PRAGMA journal_mode=WAL;` for concurrent reads during writes.
+- `PRAGMA synchronous=FULL;` to keep crash durability in WAL mode.
+- `schema.sql` is cached once at import time instead of being re-read on every `connect()`.
+- All fields are also re-validated in Python (`_row_to_server_record`) when read, catching corrupted or pre-CHECK databases.
 
 | Field | Purpose |
 | --- | --- |
@@ -80,12 +91,12 @@ Files are published in strict order:
 
 1. `files/<fileId>.enc`
 2. `files/<fileId>.meta.json`
-3. `records/<fileId>.server.json` (commit point)
+3. SQLite row in `vaultnest.db` (`files` table, commit point)
 
-- Each directory is `fsync`ed after publishing so directory entry changes survive sudden power loss on POSIX filesystems.
-- If any step fails (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync`.
-- Because `records/<fileId>.server.json` is written last, an interrupted or failed `add` never appears in `list`.
-- `list_files()` scans only `records/*.server.json`, skips invalid or corrupt entries (such as `junk.server.json` or malformed JSON) so one bad file cannot break the whole listing, and returns valid records. `scan_files()` returns `(records, errors)` so callers such as the CLI can report each skipped entry on `stderr` and exit non-zero.
+- `files/` is `fsync`ed after publishing `.enc` and `.meta.json`, and SQLite commits with `PRAGMA synchronous=FULL;` so changes survive sudden power loss on POSIX filesystems.
+- If any step fails (including `SystemExit` raised by CLI signal handlers or `KeyboardInterrupt`, caught via `BaseException` and re-raised), the DB row (if inserted) is deleted, any active temp file is closed and unlinked, and any files already published by that call are unlinked in reverse order with directory `fsync` — all while holding `file_id_lock`.
+- Because the SQLite row is inserted last, an interrupted or failed `add` never appears in `list`.
+- `list_files()` / `scan_files()` query only the `files` table in `vaultnest.db`, skip invalid rows (e.g., from a corrupted or pre-CHECK database) so one bad row cannot break the whole listing, and return valid records. `scan_files()` returns `(records, errors)` so callers such as the CLI can report each skipped entry on `stderr` and exit non-zero.
 
 ### Incomplete entries (leftover files without a server record)
 If the process is killed with `SIGKILL` or power is lost between publishing `.enc`/`.meta.json` and committing `.server.json`, leftover files remain in `files/` without a record in `records/`:
@@ -113,7 +124,7 @@ If the process is killed with `SIGKILL` or power is lost between publishing `.en
 - `delete_file()` still works if `.locks/` does not exist yet (creating it only when at least one file for `fileId` is present).
 
 ### Clean deletion order on `delete`
-Removes in reverse commit order: `records/<fileId>.server.json` (with `fsync_dir(records/)`), then `files/<fileId>.meta.json`, then `files/<fileId>.enc` (with `fsync_dir(files/)`). Deleting the record first guarantees the entry disappears from `list` immediately even if interrupted midway.
+Removes in reverse commit order: SQLite row in `vaultnest.db`, then `files/<fileId>.meta.json`, then `files/<fileId>.enc` (with `fsync_dir(files/)`), all inside `file_id_lock`. Deleting the DB row first guarantees the entry disappears from `list` immediately even if interrupted midway.
 
 ### Signal handling (library vs CLI)
 - `vaultnest_storage.atomic` maintains a thread-safe registry of active temp files protected by `threading.RLock()` (so a signal handler interrupting the same thread while it already holds the lock cannot deadlock) and exposes `cleanup_active_temp_files()`, **without** installing signal handlers. This keeps the library safe to import inside FastAPI / Uvicorn (which manage signals themselves).

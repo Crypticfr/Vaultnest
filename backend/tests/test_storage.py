@@ -8,11 +8,14 @@ import json
 import os
 import secrets
 import signal
+import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -30,6 +33,7 @@ from vaultnest_storage import (  # noqa: E402
     add_file_stream,
     atomic,
     cleanup_active_temp_files,
+    db,
     delete_file,
     get_file,
     get_storage_paths,
@@ -149,12 +153,25 @@ class VaultNestStorageTests(unittest.TestCase):
 
         paths = get_storage_paths(self.storage_dir)
         self.assertEqual((paths.files_dir / f"{fid}.meta.json").read_bytes(), meta_bytes)
-        self.assertTrue((paths.records_dir / f"{fid}.server.json").exists())
+        db_path = paths.root_dir / "vaultnest.db"
+        self.assertTrue(db_path.exists())
+        self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+        self.assertFalse((paths.records_dir / f"{fid}.server.json").exists())
 
-        record_json = json.loads((paths.records_dir / f"{fid}.server.json").read_text("utf-8"))
+        with closing(db.connect(paths.root_dir)) as conn:
+            row = db.find_file(conn, fid)
+        self.assertIsNotNone(row)
+        assert row is not None
         self.assertEqual(
-            set(record_json.keys()),
-            {"fileId", "storedSize", "sha256", "metaSize", "metaSha256", "uploadedAt"},
+            dict(row),
+            {
+                "file_id": rec.file_id,
+                "stored_size": rec.stored_size,
+                "sha256": rec.sha256,
+                "meta_size": rec.meta_size,
+                "meta_sha256": rec.meta_sha256,
+                "uploaded_at": rec.uploaded_at,
+            },
         )
 
         listed = list_files(storage_dir=self.storage_dir)
@@ -472,27 +489,56 @@ class VaultNestStorageTests(unittest.TestCase):
     def test_corrupt_server_record_rejected(self) -> None:
         fid, enc_src, meta_src, _, _ = self._write_pair()
         add_file(enc_src, meta_src, storage_dir=self.storage_dir)
-        record_path = get_storage_paths(self.storage_dir).records_dir / f"{fid}.server.json"
-        record_path.write_bytes(b"{corrupt")
+        paths = get_storage_paths(self.storage_dir)
+        for suffix in ("", "-wal", "-shm"):
+            p = paths.root_dir / f"vaultnest.db{suffix}"
+            if p.exists():
+                p.unlink()
+        (paths.root_dir / "vaultnest.db").write_bytes(b"not-a-sqlite-db")
 
         with self.assertRaises(StorageError) as ctx:
             get_file(fid, self.out_dir, storage_dir=self.storage_dir)
-        self.assertEqual(ctx.exception.code, "INVALID_JSON")
+        self.assertEqual(ctx.exception.code, "CORRUPT_RECORD")
 
-        # list_files must skip the corrupt entry rather than failing the whole listing.
-        self.assertEqual(list_files(storage_dir=self.storage_dir), [])
+        with self.assertRaises(StorageError) as ctx:
+            list_files(storage_dir=self.storage_dir)
+        self.assertEqual(ctx.exception.code, "CORRUPT_RECORD")
 
     def test_list_skips_bad_records_and_cli_reports_them_nonzero(self) -> None:
+        # Use a legacy table without CHECK constraints to simulate invalid rows
+        # already sitting in SQLite alongside a valid record.
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        db_path = self.storage_dir / "vaultnest.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE files (
+                    file_id TEXT PRIMARY KEY,
+                    stored_size INTEGER,
+                    sha256 TEXT,
+                    meta_size INTEGER,
+                    meta_sha256 TEXT,
+                    uploaded_at TEXT
+                )
+                """
+            )
+            conn.commit()
+
         valid_fid, enc_src, meta_src, _, _ = self._write_pair()
         valid_rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
 
-        paths = get_storage_paths(self.storage_dir)
-        bad_name = "junk.server.json"
-        (paths.records_dir / bad_name).write_bytes(b"not a record")
-
+        bad_name = "junk-id"
         corrupt_fid = secrets.token_hex(16)
-        corrupt_name = f"{corrupt_fid}.server.json"
-        (paths.records_dir / corrupt_name).write_bytes(b"{corrupt")
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
+                (bad_name, 100, "a" * 64, 50, "b" * 64, "2026-12-25T10:00:00Z"),
+            )
+            conn.execute(
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
+                (corrupt_fid, 100, "not-a-hash", 50, "b" * 64, "2026-12-25T11:00:00Z"),
+            )
+            conn.commit()
 
         listed = list_files(storage_dir=self.storage_dir)
         self.assertEqual(listed, [valid_rec])
@@ -509,7 +555,7 @@ class VaultNestStorageTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn(valid_fid, proc.stdout)
         self.assertIn(bad_name, proc.stderr)
-        self.assertIn(corrupt_name, proc.stderr)
+        self.assertIn(corrupt_fid, proc.stderr)
 
     # --- Point 4: 64 KiB cap on .meta.json ---
 
@@ -558,7 +604,6 @@ class VaultNestStorageTests(unittest.TestCase):
             add_file(enc_src, meta_src, storage_dir=self.storage_dir)
             synced_add = [c.args[0] for c in spy_atomic.call_args_list]
             self.assertIn(paths.files_dir, synced_add)
-            self.assertIn(paths.records_dir, synced_add)
 
             spy_storage.reset_mock()
             spy_atomic.reset_mock()
@@ -568,7 +613,6 @@ class VaultNestStorageTests(unittest.TestCase):
             spy_storage.reset_mock()
             spy_atomic.reset_mock()
             delete_file(fid, storage_dir=self.storage_dir)
-            self.assertIn(paths.records_dir, [c.args[0] for c in spy_atomic.call_args_list])
             self.assertIn(paths.files_dir, [c.args[0] for c in spy_storage.call_args_list])
 
     # --- Interrupted / failed writes ---
@@ -590,22 +634,15 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_interrupted_add_rolls_back_enc_and_meta_on_record_publish_failure(self) -> None:
         fid, enc_src, meta_src, _, _ = self._write_pair()
-        real_write_atomic = atomic.write_new_bytes_atomic
-        calls = 0
 
-        def fail_on_record(dest_path: Path, data: bytes, *, sync_dir: bool = True) -> None:
-            nonlocal calls
-            calls += 1
-            if str(dest_path).endswith(".server.json"):
-                raise OSError("simulated crash before commit")
-            real_write_atomic(dest_path, data, sync_dir=sync_dir)
+        def fail_on_insert(*_args: object, **_kwargs: object) -> None:
+            raise OSError("simulated crash before DB commit")
 
-        with mock.patch.object(storage, "write_new_bytes_atomic", side_effect=fail_on_record):
+        with mock.patch.object(db, "insert_file", side_effect=fail_on_insert):
             with self.assertRaises(OSError):
                 add_file(enc_src, meta_src, storage_dir=self.storage_dir)
 
         paths = get_storage_paths(self.storage_dir)
-        self.assertGreaterEqual(calls, 2)
         self._assert_dir_empty(paths.files_dir)
         self._assert_dir_empty(paths.records_dir)
         self.assertEqual(list_files(storage_dir=self.storage_dir), [])
@@ -852,7 +889,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         import io
         import threading
 
-        # --- Thread race: delete runs while commit_staged_enc is between .enc and .server.json ---
+        # --- Thread race: delete runs while commit_staged_enc is between .enc/.meta and DB insert ---
         fid = secrets.token_hex(16)
         enc_bytes = make_enc_container(fid)
         meta_bytes = make_meta_bytes(fid)
@@ -860,13 +897,19 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
 
         delete_errors: list[BaseException] = []
         delete_thread: threading.Thread | None = None
-        real_write_atomic = atomic.write_new_bytes_atomic
+        real_insert = db.insert_file
 
-        def trigger_delete_before_record(
-            dest_path: Path, data: bytes, *, sync_dir: bool = True
+        def trigger_delete_before_insert(
+            conn: sqlite3.Connection,
+            file_id: str,
+            stored_size: int,
+            sha256: str,
+            meta_size: int,
+            meta_sha256: str,
+            uploaded_at: str,
         ) -> None:
             nonlocal delete_thread
-            if str(dest_path).endswith(".server.json") and delete_thread is None:
+            if delete_thread is None:
                 def _deleter() -> None:
                     try:
                         delete_file(fid, storage_dir=self.storage_dir)
@@ -877,11 +920,9 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                 delete_thread.start()
                 # Give the deleter a moment to either race ahead (bug) or block on flock (fix).
                 delete_thread.join(timeout=0.15)
-            real_write_atomic(dest_path, data, sync_dir=sync_dir)
+            real_insert(conn, file_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at)
 
-        with mock.patch.object(
-            storage, "write_new_bytes_atomic", side_effect=trigger_delete_before_record
-        ):
+        with mock.patch.object(db, "insert_file", side_effect=trigger_delete_before_insert):
             add_file_stream(io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir)
 
         self.assertIsNotNone(delete_thread)
@@ -890,13 +931,14 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         self.assertFalse(delete_thread.is_alive(), "delete thread hung waiting on lock")
         self.assertEqual(delete_errors, [])
 
-        # Invariant: either all 3 files exist or NONE exist (never record without .enc/.meta).
-        rec_exists = (paths.records_dir / f"{fid}.server.json").exists()
+        # Invariant: either DB row + both files exist or NONE exist.
+        with closing(db.connect(paths.root_dir)) as conn:
+            rec_exists = db.find_file(conn, fid) is not None
         enc_exists = (paths.files_dir / f"{fid}.enc").exists()
         meta_exists = (paths.files_dir / f"{fid}.meta.json").exists()
         self.assertEqual(rec_exists, enc_exists)
         self.assertEqual(rec_exists, meta_exists)
-        self.assertFalse(rec_exists, "Expected delete to remove all 3 files after commit")
+        self.assertFalse(rec_exists, "Expected delete to remove DB row and both files after commit")
 
         # --- Cross-process race: second process calls delete_file while commit holds lock ---
         fid2 = secrets.token_hex(16)
@@ -910,11 +952,17 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
             f"delete_file({fid2!r}, storage_dir={str(self.storage_dir)!r})"
         )
 
-        def trigger_proc_delete_before_record(
-            dest_path: Path, data: bytes, *, sync_dir: bool = True
+        def trigger_proc_delete_before_insert(
+            conn: sqlite3.Connection,
+            file_id: str,
+            stored_size: int,
+            sha256: str,
+            meta_size: int,
+            meta_sha256: str,
+            uploaded_at: str,
         ) -> None:
             nonlocal del_proc
-            if str(dest_path).endswith(".server.json") and del_proc is None:
+            if del_proc is None:
                 del_proc = subprocess.Popen(
                     [sys.executable, "-c", child_code],
                     env=env,
@@ -927,11 +975,9 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                     del_proc.wait(timeout=0.35)
                 except subprocess.TimeoutExpired:
                     pass
-            real_write_atomic(dest_path, data, sync_dir=sync_dir)
+            real_insert(conn, file_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at)
 
-        with mock.patch.object(
-            storage, "write_new_bytes_atomic", side_effect=trigger_proc_delete_before_record
-        ):
+        with mock.patch.object(db, "insert_file", side_effect=trigger_proc_delete_before_insert):
             add_file_stream(io.BytesIO(enc2), meta2, storage_dir=self.storage_dir)
 
         self.assertIsNotNone(del_proc)
@@ -944,7 +990,8 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
             self.fail("child delete process hung waiting on lock")
         self.assertEqual(del_proc.returncode, 0, stderr)
 
-        self.assertFalse((paths.records_dir / f"{fid2}.server.json").exists())
+        with closing(db.connect(paths.root_dir)) as conn:
+            self.assertIsNone(db.find_file(conn, fid2))
         self.assertFalse((paths.files_dir / f"{fid2}.enc").exists())
         self.assertFalse((paths.files_dir / f"{fid2}.meta.json").exists())
 

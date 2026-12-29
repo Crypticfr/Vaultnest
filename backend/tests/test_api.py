@@ -192,18 +192,41 @@ class VaultNestApiTests(unittest.TestCase):
     # --- List skips bad records and logs them ---
 
     def test_list_logs_bad_records_and_returns_valid_ones(self) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        # Use a legacy table without CHECK constraints so a bad row can coexist
+        # with a valid uploaded record in SQLite.
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        db_path = self.storage_dir / "vaultnest.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE files (
+                    file_id TEXT PRIMARY KEY,
+                    stored_size INTEGER,
+                    sha256 TEXT,
+                    meta_size INTEGER,
+                    meta_sha256 TEXT,
+                    uploaded_at TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
+                ("junk-id", 100, "a" * 64, 50, "b" * 64, "2026-12-25T10:00:00Z"),
+            )
+            conn.commit()
+
         fid, _, _, resp = self._upload()
         self.assertEqual(resp.status_code, 201)
-
-        paths = get_storage_paths(self.storage_dir)
-        (paths.records_dir / "junk.server.json").write_bytes(b"bad")
 
         with self.assertLogs("vaultnest_api", level="WARNING") as logs:
             listed = self.client.get("/files")
 
         self.assertEqual(listed.status_code, 200)
         self.assertEqual([item["fileId"] for item in listed.json()["files"]], [fid])
-        self.assertTrue(any("junk.server.json" in entry for entry in logs.output))
+        self.assertTrue(any("junk-id" in entry for entry in logs.output))
 
     # --- Duplicates, invalid IDs, missing & incomplete entries ---
 

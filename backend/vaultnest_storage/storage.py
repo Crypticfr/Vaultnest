@@ -1,7 +1,7 @@
 """Core VaultNest opaque blob storage operations (no CLI, no decryption).
 
 Designed to be imported directly by a future FastAPI layer or called from cli.py.
-Requires Python 3.10+.
+Requires Python 3.11+.
 """
 
 from __future__ import annotations
@@ -10,14 +10,16 @@ import errno
 import fcntl
 import hashlib
 import hmac
-import json
 import os
+import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
+
+from . import db
 
 from .atomic import (
     BUFFER_SIZE,
@@ -37,12 +39,11 @@ from .atomic import (
 from .validation import (
     CONTAINER_HEADER_BYTES,
     MAX_META_BYTES,
-    MAX_SERVER_RECORD_BYTES,
+    SHA256_REGEX,
     ServerRecord,
     validate_client_metadata,
     validate_container_header,
     validate_file_id,
-    validate_server_record,
 )
 
 DEFAULT_STORAGE_DIR = Path("storage")
@@ -174,13 +175,25 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _raise_existing_entry_error(paths: StoragePaths, file_id: str) -> None:
+def _raise_existing_entry_error(
+    paths: StoragePaths,
+    file_id: str,
+    conn: sqlite3.Connection | None = None,
+) -> None:
     """Distinguish between a committed duplicate and leftover incomplete files."""
-    if _record_path(paths, file_id).exists():
-        raise StorageError(
-            "DUPLICATE_FILE",
-            f"File ID {file_id} is already stored; refusing to overwrite.",
-        )
+    if conn is not None:
+        if db.find_file(conn, file_id) is not None:
+            raise StorageError(
+                "DUPLICATE_FILE",
+                f"File ID {file_id} is already stored; refusing to overwrite.",
+            )
+    elif (paths.root_dir / "vaultnest.db").exists():
+        with closing(db.connect(paths.root_dir)) as check_conn:
+            if db.find_file(check_conn, file_id) is not None:
+                raise StorageError(
+                    "DUPLICATE_FILE",
+                    f"File ID {file_id} is already stored; refusing to overwrite.",
+                )
     if _enc_path(paths, file_id).exists() or _meta_path(paths, file_id).exists():
         raise StorageError(
             "INCOMPLETE_ENTRY",
@@ -221,7 +234,7 @@ def commit_staged_enc(
 
     Used by add_file_stream() and by the streaming multipart upload handler so
     uploads are written to disk only once. Commit order is
-    .enc -> .meta.json -> .server.json, with BaseException rollback.
+    .enc -> .meta.json -> SQLite row, with BaseException rollback.
     """
     paths = get_storage_paths(storage_dir)
     file_id = validate_client_metadata(meta_bytes)
@@ -230,64 +243,83 @@ def commit_staged_enc(
 
     dest_enc = _enc_path(paths, file_id)
     dest_meta = _meta_path(paths, file_id)
-    dest_record = _record_path(paths, file_id)
 
     published: list[Path] = []
     enc_handed_off = False
+    db_inserted = False
     try:
         # Hold the per-file-ID bucket lock across duplicate re-check, publish,
-        # and any rollback so a concurrent delete cannot interleave mid-commit.
+        # DB insert, and any rollback so a concurrent delete cannot interleave.
         with file_id_lock(paths, file_id):
-            try:
-                _raise_existing_entry_error(paths, file_id)
-
+            with closing(db.connect(paths.root_dir)) as conn:
                 try:
-                    publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
-                except StorageError as exc:
-                    if exc.code == "FILE_EXISTS":
-                        _raise_existing_entry_error(paths, file_id)
+                    _raise_existing_entry_error(paths, file_id, conn=conn)
+
+                    try:
+                        publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
+                    except StorageError as exc:
+                        if exc.code == "FILE_EXISTS":
+                            _raise_existing_entry_error(paths, file_id, conn=conn)
+                        raise
+                    enc_handed_off = True
+                    published.append(dest_enc)
+
+                    # Write the client's exact .meta.json bytes (never re-serialized) so
+                    # formatting, key order, and opaque fields remain bit-for-bit intact.
+                    try:
+                        write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=True)
+                    except StorageError as exc:
+                        if exc.code == "FILE_EXISTS":
+                            _raise_existing_entry_error(paths, file_id, conn=conn)
+                        raise
+                    published.append(dest_meta)
+
+                    record = ServerRecord(
+                        file_id=file_id,
+                        stored_size=stored_size,
+                        sha256=enc_sha256,
+                        meta_size=meta_size,
+                        meta_sha256=meta_sha256,
+                        uploaded_at=_utc_now_iso(),
+                    )
+
+                    # Insert the DB row LAST so readers only see fully stored files.
+                    try:
+                        db.insert_file(
+                            conn,
+                            record.file_id,
+                            record.stored_size,
+                            record.sha256,
+                            record.meta_size,
+                            record.meta_sha256,
+                            record.uploaded_at,
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        if db.find_file(conn, file_id) is not None:
+                            raise StorageError(
+                                "DUPLICATE_FILE",
+                                f"File ID {file_id} is already stored; refusing to overwrite.",
+                            ) from None
+                        raise StorageError(
+                            "CORRUPT_RECORD",
+                            f"Database rejected record for file ID {file_id}: {exc}",
+                        ) from exc
+                    db_inserted = True
+
+                    return record
+                except BaseException:
+                    # Keep the lock held through DB cleanup, temp cleanup, and
+                    # file rollback (reverse commit order: DB row -> meta -> enc).
+                    if db_inserted:
+                        try:
+                            db.delete_file(conn, file_id)
+                        except sqlite3.Error:
+                            pass
+                    if not enc_handed_off:
+                        cleanup_temp_file(tmp_enc_path)
+                    if published:
+                        _rollback_published(published)
                     raise
-                enc_handed_off = True
-                published.append(dest_enc)
-
-                # Write the client's exact .meta.json bytes (never re-serialized) so
-                # formatting, key order, and opaque fields remain bit-for-bit intact.
-                try:
-                    write_new_bytes_atomic(dest_meta, meta_bytes, sync_dir=True)
-                except StorageError as exc:
-                    if exc.code == "FILE_EXISTS":
-                        _raise_existing_entry_error(paths, file_id)
-                    raise
-                published.append(dest_meta)
-
-                record = ServerRecord(
-                    file_id=file_id,
-                    stored_size=stored_size,
-                    sha256=enc_sha256,
-                    meta_size=meta_size,
-                    meta_sha256=meta_sha256,
-                    uploaded_at=_utc_now_iso(),
-                )
-                record_bytes = (json.dumps(record.to_dict(), indent=2) + "\n").encode("utf-8")
-
-                # Publish the server record LAST so list_files() only sees fully stored files.
-                try:
-                    write_new_bytes_atomic(dest_record, record_bytes, sync_dir=True)
-                except StorageError as exc:
-                    if exc.code == "FILE_EXISTS":
-                        _raise_existing_entry_error(paths, file_id)
-                    raise
-                published.append(dest_record)
-
-                return record
-            except BaseException:
-                # Keep the lock held through cleanup and rollback so no concurrent
-                # add/delete can observe half-rolled-back files.
-                if not enc_handed_off:
-                    cleanup_temp_file(tmp_enc_path)
-                if published:
-                    _rollback_published(published)
-                raise
     except BaseException:
         # Handles errors before entering the lock (e.g., lock open failure).
         if not enc_handed_off:
@@ -378,34 +410,85 @@ def add_file(
         return add_file_stream(src_handle, meta_bytes, storage_dir=storage_dir)
 
 
+def _db_path(paths: StoragePaths) -> Path:
+    return paths.root_dir / "vaultnest.db"
+
+
+def _row_to_server_record(
+    row: sqlite3.Row,
+    expected_file_id: str | None = None,
+) -> ServerRecord:
+    """Convert and validate a SQLite files row into a ServerRecord.
+
+    Re-validates fields in Python to catch corrupted DB files or databases
+    created before the lowercase-hex CHECK constraints were added.
+    """
+    file_id = row["file_id"]
+    if not isinstance(file_id, str):
+        raise StorageError("CORRUPT_RECORD", "Database row has invalid fileId.")
+    file_id = validate_file_id(file_id)
+    if expected_file_id is not None and file_id != expected_file_id:
+        raise StorageError(
+            "CORRUPT_RECORD",
+            f"Database row fileId ({file_id}) does not match {expected_file_id}.",
+        )
+
+    stored_size = row["stored_size"]
+    if type(stored_size) is not int or stored_size < 0:
+        raise StorageError("CORRUPT_RECORD", f"Invalid storedSize for {file_id}.")
+
+    sha256 = row["sha256"]
+    if not isinstance(sha256, str) or not SHA256_REGEX.match(sha256):
+        raise StorageError("CORRUPT_RECORD", f"Invalid sha256 for {file_id}.")
+
+    meta_size = row["meta_size"]
+    if type(meta_size) is not int or meta_size < 0 or meta_size > MAX_META_BYTES:
+        raise StorageError("CORRUPT_RECORD", f"Invalid metaSize for {file_id}.")
+
+    meta_sha256 = row["meta_sha256"]
+    if not isinstance(meta_sha256, str) or not SHA256_REGEX.match(meta_sha256):
+        raise StorageError("CORRUPT_RECORD", f"Invalid metaSha256 for {file_id}.")
+
+    uploaded_at = row["uploaded_at"]
+    if not isinstance(uploaded_at, str) or not uploaded_at:
+        raise StorageError("CORRUPT_RECORD", f"Invalid uploadedAt for {file_id}.")
+
+    return ServerRecord(
+        file_id=file_id,
+        stored_size=stored_size,
+        sha256=sha256,
+        meta_size=meta_size,
+        meta_sha256=meta_sha256,
+        uploaded_at=uploaded_at,
+    )
+
+
 def scan_files(
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
 ) -> tuple[list[ServerRecord], list[RecordError]]:
-    """Scan records/ returning (valid_records, errors) without letting one bad entry abort.
+    """Query SQLite returning (valid_records, errors) without letting one bad row abort.
 
-    Only records/*.server.json are scanned, so interrupted adds, leftover files
-    without a server record, and stale .tmp files never appear in either list.
+    If vaultnest.db does not exist yet, returns ([], []) without creating it.
+    Uncommitted leftover files in files/ without a DB row never appear here.
     """
     paths = get_storage_paths(storage_dir)
-    if not paths.records_dir.exists():
+    if not _db_path(paths).exists():
         return [], []
 
     records: list[ServerRecord] = []
     errors: list[RecordError] = []
-    with os.scandir(paths.records_dir) as entries:
-        for entry in entries:
-            if not entry.name.endswith(RECORD_SUFFIX):
-                continue
-            try:
-                file_id = validate_file_id(entry.name[: -len(RECORD_SUFFIX)])
-                raw_bytes = read_regular_file_bounded(
-                    Path(entry.path), MAX_SERVER_RECORD_BYTES, f"server record {entry.name}"
-                )
-                records.append(validate_server_record(raw_bytes, file_id))
-            except StorageError as exc:
-                errors.append(RecordError(name=entry.name, code=exc.code, message=exc.message))
-            except OSError as exc:
-                errors.append(RecordError(name=entry.name, code="IO_ERROR", message=str(exc)))
+    try:
+        with closing(db.connect(paths.root_dir)) as conn:
+            rows = db.list_files(conn)
+    except sqlite3.DatabaseError as exc:
+        raise StorageError("CORRUPT_RECORD", f"Cannot read metadata database: {exc}") from exc
+
+    for row in rows:
+        raw_id = row["file_id"] if "file_id" in row.keys() else "<unknown>"
+        try:
+            records.append(_row_to_server_record(row))
+        except StorageError as exc:
+            errors.append(RecordError(name=str(raw_id), code=exc.code, message=exc.message))
 
     records.sort(key=lambda rec: (rec.uploaded_at, rec.file_id))
     errors.sort(key=lambda err: err.name)
@@ -415,8 +498,8 @@ def scan_files(
 def list_files(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> list[ServerRecord]:
     """Return all valid committed server records sorted by upload time then file ID.
 
-    Invalid or corrupt entries in records/ are skipped so one bad file cannot
-    break the listing. Call scan_files() to also inspect skipped entries.
+    Invalid rows in SQLite are skipped so one bad row cannot break the listing.
+    Call scan_files() to also inspect skipped rows.
     """
     records, _ = scan_files(storage_dir)
     return records
@@ -426,37 +509,41 @@ def load_record_and_paths(
     file_id: str,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
 ) -> tuple[ServerRecord, Path, Path]:
-    """Validate file_id, load its server record, and return (record, enc_path, meta_path).
+    """Validate file_id, load its SQLite record, and return (record, enc_path, meta_path).
 
     Distinguishes missing entries from incomplete entries (leftover files without
-    a server record) and corrupted server records.
+    a DB row) and corrupted database records.
     """
     valid_id = validate_file_id(file_id)
     paths = get_storage_paths(storage_dir)
 
-    record_file = _record_path(paths, valid_id)
     stored_meta = _meta_path(paths, valid_id)
     stored_enc = _enc_path(paths, valid_id)
 
-    try:
-        record_bytes = read_regular_file_bounded(
-            record_file, MAX_SERVER_RECORD_BYTES, f"server record for {valid_id}"
-        )
-    except StorageError as exc:
-        if exc.code == "FILE_NOT_FOUND":
-            if stored_enc.exists() or stored_meta.exists():
-                raise StorageError(
-                    "INCOMPLETE_ENTRY",
-                    f"Incomplete entry for file ID {valid_id}: leftover files exist "
-                    f"without a server record. Run delete {valid_id} to clean up.",
-                ) from None
+    row: sqlite3.Row | None = None
+    if _db_path(paths).exists():
+        try:
+            with closing(db.connect(paths.root_dir)) as conn:
+                row = db.find_file(conn, valid_id)
+        except sqlite3.DatabaseError as exc:
             raise StorageError(
-                "FILE_NOT_FOUND",
-                f"No stored file found for file ID {valid_id}.",
-            ) from None
-        raise
+                "CORRUPT_RECORD",
+                f"Cannot read metadata database for file ID {valid_id}: {exc}",
+            ) from exc
 
-    record = validate_server_record(record_bytes, valid_id)
+    if row is None:
+        if stored_enc.exists() or stored_meta.exists():
+            raise StorageError(
+                "INCOMPLETE_ENTRY",
+                f"Incomplete entry for file ID {valid_id}: leftover files exist "
+                f"without a server record. Run delete {valid_id} to clean up.",
+            )
+        raise StorageError(
+            "FILE_NOT_FOUND",
+            f"No stored file found for file ID {valid_id}.",
+        )
+
+    record = _row_to_server_record(row, expected_file_id=valid_id)
     return record, stored_enc, stored_meta
 
 
@@ -700,21 +787,21 @@ def delete_file(
 ) -> DeleteResult:
     """Remove stored files for file_id, including leftover incomplete entries.
 
-    Deletes in reverse commit order (.server.json -> .meta.json -> .enc) so a
+    Deletes in reverse commit order (SQLite row -> .meta.json -> .enc) so a
     file disappears from list_files() immediately even if interrupted midway,
-    and fsyncs each affected parent directory.
+    and fsyncs files/ when files are removed.
     """
     valid_id = validate_file_id(file_id)
     paths = get_storage_paths(storage_dir)
 
-    record_file = _record_path(paths, valid_id)
     meta_file = _meta_path(paths, valid_id)
     enc_file = _enc_path(paths, valid_id)
+    db_exists = _db_path(paths).exists()
 
-    # Avoid creating .locks/ when deleting a non-existent ID on an uninitialized dir;
-    # if any file exists (including legacy dirs without .locks/), file_id_lock creates it.
+    # Avoid creating .locks/ or vaultnest.db when deleting a non-existent ID on
+    # an uninitialized dir; if anything exists, file_id_lock creates .locks/.
     if not paths.locks_dir.exists() and not (
-        record_file.exists() or meta_file.exists() or enc_file.exists()
+        db_exists or meta_file.exists() or enc_file.exists()
     ):
         raise StorageError(
             "FILE_NOT_FOUND",
@@ -722,7 +809,16 @@ def delete_file(
         )
 
     with file_id_lock(paths, valid_id):
-        removed_record = unlink_if_exists(record_file, sync_dir=True)
+        removed_record = False
+        if _db_path(paths).exists():
+            try:
+                with closing(db.connect(paths.root_dir)) as conn:
+                    removed_record = db.delete_file(conn, valid_id)
+            except sqlite3.DatabaseError as exc:
+                raise StorageError(
+                    "CORRUPT_RECORD",
+                    f"Cannot delete record from metadata database: {exc}",
+                ) from exc
         removed_meta = unlink_if_exists(meta_file, sync_dir=False)
         removed_enc = unlink_if_exists(enc_file, sync_dir=False)
         if removed_meta or removed_enc:

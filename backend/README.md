@@ -8,8 +8,8 @@ No FastAPI, database, accounts, or web UI are included yet. The core storage fun
 
 ## Requirements
 
-- **Minimum Python version:** **Python 3.10+** (standard library only — zero third-party packages).
-- Tested on Linux. Uses POSIX atomic hard links (`os.link`) and directory `fsync`.
+- **Minimum Python version:** **Python 3.11+** (standard library only — zero third-party packages).
+- Tested on Linux. Uses POSIX atomic hard links (`os.link`), `fcntl.flock`, directory `fsync`, and built-in `sqlite3` (`vaultnest.db`, mode `0600`, WAL + `FULL` sync).
 
 ## Setup
 
@@ -26,10 +26,10 @@ All commands default to `./storage` (i.e. `backend/storage/`, which is ignored b
 
 | Command | Description |
 | --- | --- |
-| `python3 -m vaultnest_storage add <enc-file> <meta-file> [--storage-dir <dir>]` | Validate non-secret headers, copy `.enc` (1 MiB streaming buffer + inline SHA-256) and verbatim `.meta.json`, and publish the server record last. Never overwrites existing or incomplete entries. |
-| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all valid committed entries. Skips invalid or corrupt records, prints each on `stderr`, and exits non-zero if any were skipped. |
+| `python3 -m vaultnest_storage add <enc-file> <meta-file> [--storage-dir <dir>]` | Validate non-secret headers, copy `.enc` (1 MiB streaming buffer + inline SHA-256) and verbatim `.meta.json`, and insert the SQLite row last. Never overwrites existing or incomplete entries. |
+| `python3 -m vaultnest_storage list [--storage-dir <dir>]` | Show `fileId`, stored `.enc` byte size, and upload timestamp for all valid committed entries in `vaultnest.db`. Skips invalid rows, prints each on `stderr`, and exits non-zero if any were skipped. |
 | `python3 -m vaultnest_storage get <file-id> --out <dir> [--storage-dir <dir>]` | Verify `.meta.json` and `.enc` sizes and SHA-256 digests, then atomically publish both into `<dir>`. Never overwrites existing output files and leaves no partial output on failure. |
-| `python3 -m vaultnest_storage delete <file-id> [--storage-dir <dir>]` | Remove the server record, `.meta.json`, and `.enc`. Also cleans up leftover incomplete files that have no server record. |
+| `python3 -m vaultnest_storage delete <file-id> [--storage-dir <dir>]` | Remove the SQLite row, `.meta.json`, and `.enc`. Also cleans up leftover incomplete files that have no DB row. |
 
 ## Examples
 

@@ -30,7 +30,7 @@ All settings are read from environment variables at startup:
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/`, `records/`, and `.locks/`). |
+| `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/`, `.locks/`, and `vaultnest.db`). |
 | `VAULTNEST_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Maximum allowed `.enc` upload size. Enforced before writing the full body to disk. |
 | `VAULTNEST_PORT` | `8000` | TCP port (`1`–`65535`). |
 
@@ -146,7 +146,7 @@ curl -fL http://127.0.0.1:8000/files/<file-id>/meta -o <file-id>.meta.json
 
 ### `DELETE /files/{id}` — Delete stored or incomplete entry
 
-Deletes `.server.json`, `.meta.json`, and `.enc` (including leftover incomplete entries with no server record):
+Deletes the SQLite record in `vaultnest.db`, `.meta.json`, and `.enc` (including leftover incomplete entries with no DB row):
 
 ```bash
 curl -i -X DELETE http://127.0.0.1:8000/files/<file-id>
