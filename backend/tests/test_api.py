@@ -755,6 +755,71 @@ class VaultNestApiTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.json()["error"]["code"], "DB_BUSY")
 
+    def test_auth_semaphore_not_released_early_on_cancel_and_recovers(self) -> None:
+        """Cancelling an auth request must hold its slot until the worker exits."""
+        import threading
+        from unittest import mock
+
+        async def _run() -> None:
+            s_dir = self.root / "cancel_auth_storage"
+            c_app = create_app(
+                ApiSettings(
+                    storage_dir=s_dir,
+                    allow_signup=True,
+                    max_concurrent_auth=1,
+                    login_rate_limit=20,
+                    ip_rate_limit=20,
+                )
+            )
+            # Extract the /auth/login endpoint callable directly so we can cancel
+            # deterministically while the worker thread is paused on an Event.
+            login_route = next(r.endpoint for r in c_app.routes if getattr(r, "path", None) == "/auth/login")
+
+            worker_started = threading.Event()
+            allow_worker_exit = threading.Event()
+            call_count = 0
+
+            def _slow_login(*_args: object, **_kwargs: object) -> tuple[str, dict[str, object]]:
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    worker_started.set()
+                    allow_worker_exit.wait(timeout=5.0)
+                    raise RuntimeError("cancelled worker finished late")
+                return "tok", {"accountId": "0" * 32, "username": "alice"}
+
+            class _FakeReq:
+                client = type("C", (), {"host": "127.0.0.1"})()
+                headers: dict[str, str] = {}
+
+                async def stream(self):
+                    yield b'{"username":"alice","authKey":"' + b"A" * 44 + b'"}'
+
+            with mock.patch("vaultnest_api.app.login_user", side_effect=_slow_login):
+                task1 = asyncio.create_task(login_route(_FakeReq()))
+                self.assertTrue(await asyncio.to_thread(worker_started.wait, 2.0))
+                # Cancel HTTP coroutine while worker thread is still running.
+                task1.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task1
+
+                # Slot MUST still be held (locked) because worker thread has not exited.
+                self.assertTrue(c_app.state.auth_semaphore.locked())
+
+                # Start second request: it must wait instead of running concurrently.
+                task2 = asyncio.create_task(login_route(_FakeReq()))
+                await asyncio.sleep(0.05)
+                self.assertEqual(call_count, 1)
+
+                # Now let worker 1 finish -> slot releases -> request 2 succeeds.
+                allow_worker_exit.set()
+                resp2 = await asyncio.wait_for(task2, timeout=5.0)
+                self.assertEqual(resp2.status_code, 200)
+                self.assertEqual(call_count, 2)
+                self.assertFalse(c_app.state.auth_semaphore.locked())
+
+        asyncio.run(_run())
+
 
 def db_busy_storage_error():
     from vaultnest_storage import StorageError

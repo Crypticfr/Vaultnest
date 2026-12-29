@@ -10,6 +10,7 @@ import errno
 import fcntl
 import hashlib
 import hmac
+import logging
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -17,7 +18,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 from . import db
 
@@ -52,6 +53,8 @@ DEFAULT_STORAGE_DIR = Path("storage")
 RECORD_SUFFIX = ".server.json"
 META_SUFFIX = ".meta.json"
 ENC_SUFFIX = ".enc"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,41 @@ def _raise_existing_entry_error(
         )
 
 
+def _verify_commit_state(
+    conn: sqlite3.Connection,
+    storage_dir: Path,
+    file_id: str,
+    owner_id: str,
+) -> Literal["CONFIRMED_COMMITTED", "CONFIRMED_NOT_COMMITTED", "UNKNOWN"]:
+    """Determine whether file_id is committed after an uncertain failure.
+
+    Checks the original connection first, then opens a fresh read connection
+    (only on the failure path) if the original connection is closed or broken.
+    Never treats a failed lookup as 'not committed' — returns UNKNOWN so the
+    caller preserves published files rather than risking irreversible data loss.
+    """
+    try:
+        exists = db.find_file(conn, file_id, owner_id=owner_id) is not None
+        return "CONFIRMED_COMMITTED" if exists else "CONFIRMED_NOT_COMMITTED"
+    except sqlite3.Error:
+        pass
+
+    try:
+        with closing(db.connect(storage_dir)) as fresh_conn:
+            exists = db.find_file(fresh_conn, file_id, owner_id=owner_id) is not None
+            return "CONFIRMED_COMMITTED" if exists else "CONFIRMED_NOT_COMMITTED"
+    except (sqlite3.Error, OSError) as exc:
+        logger.critical(
+            "Commit state UNKNOWN for file_id=%s (owner_id=%s): "
+            "cannot verify SQLite record after publishing files (%s). "
+            "Preserving published files to prevent data loss.",
+            file_id,
+            owner_id,
+            type(exc).__name__,
+        )
+        return "UNKNOWN"
+
+
 def _rollback_published(paths: list[Path]) -> None:
     """Best-effort rollback of files published during the current failed call.
 
@@ -353,21 +391,17 @@ def commit_staged_enc(
                     return record
                 except BaseException:
                     # write_transaction already rolled back any uncommitted DB insert.
-                    # Keep file_id_lock held through temp cleanup and file rollback.
-                    # Double-check SQLite before deleting published files in case an
-                    # exception (e.g. SystemExit) struck right after conn.commit().
+                    # Keep file_id_lock held through verification, temp cleanup, and
+                    # rollback. Only unlink published files when rollback is CONFIRMED;
+                    # preserve them on CONFIRMED_COMMITTED or UNKNOWN to avoid data loss.
                     if not committed:
                         if not enc_handed_off:
                             cleanup_temp_file(tmp_enc_path)
                         if published:
-                            still_committed = False
-                            try:
-                                still_committed = (
-                                    db.find_file(conn, file_id, owner_id=valid_owner) is not None
-                                )
-                            except sqlite3.Error:
-                                pass
-                            if not still_committed:
+                            state = _verify_commit_state(
+                                conn, paths.root_dir, file_id, valid_owner
+                            )
+                            if state == "CONFIRMED_NOT_COMMITTED":
                                 _rollback_published(published)
                     raise
     except BaseException:

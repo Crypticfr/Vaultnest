@@ -118,9 +118,48 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     ip_limiter = RateLimiter(max_events=cfg.ip_rate_limit, window_seconds=60.0)
     login_limiter = RateLimiter(max_events=cfg.login_rate_limit, window_seconds=60.0)
-    # Caps simultaneous Argon2id operations so bursts cannot spike RAM on low-end
-    # hardware (each Argon2id hash uses ~64 MiB) or starve file I/O worker threads.
+    # Caps simultaneous Argon2id operations per Uvicorn worker process so bursts
+    # cannot spike RAM (~64 MiB each) or starve file I/O worker threads.
+    # Multiple Uvicorn workers each keep an independent semaphore limit.
     auth_semaphore = asyncio.Semaphore(cfg.max_concurrent_auth)
+    app.state.auth_semaphore = auth_semaphore
+
+    async def _run_auth_bounded(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run blocking Argon2id work under auth_semaphore without early cancel release.
+
+        asyncio.to_thread() cannot stop a running worker thread when a request is
+        cancelled. Releasing inside the worker's `finally` guarantees capacity is
+        only freed once the underlying Argon2id call actually exits.
+        """
+        await auth_semaphore.acquire()
+        loop = asyncio.get_running_loop()
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                auth_semaphore.release()
+
+        def _worker() -> Any:
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                try:
+                    loop.call_soon_threadsafe(_release_once)
+                except RuntimeError:
+                    # Event loop already closed during process shutdown.
+                    pass
+
+        try:
+            return await asyncio.to_thread(_worker)
+        except asyncio.CancelledError:
+            # Worker may still be running; its finally block releases the slot.
+            raise
+        except BaseException:
+            # Idempotent: frees capacity if scheduling failed or after worker error.
+            _release_once()
+            raise
 
     # Pure ASGI middleware enforcing loopback Host headers and exact-origin POST/DELETE.
     app.add_middleware(LocalSecurityMiddleware)
@@ -152,14 +191,13 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         ip = _client_ip(request)
         _check_rate_limit(ip_limiter, f"reg:{ip}")
         payload = await _read_auth_json(request)
-        async with auth_semaphore:
-            raw_token, body = await asyncio.to_thread(
-                register_user,
-                cfg.storage_dir,
-                payload,
-                default_quota_bytes=cfg.default_quota_bytes,
-                session_ttl_seconds=cfg.session_ttl_seconds,
-            )
+        raw_token, body = await _run_auth_bounded(
+            register_user,
+            cfg.storage_dir,
+            payload,
+            default_quota_bytes=cfg.default_quota_bytes,
+            session_ttl_seconds=cfg.session_ttl_seconds,
+        )
         response = JSONResponse(
             status_code=201,
             content=body,
@@ -189,13 +227,12 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         user_key = raw_user.strip().lower() if isinstance(raw_user, str) else ""
         _check_rate_limit(login_limiter, f"{ip}:{user_key}")
 
-        async with auth_semaphore:
-            raw_token, body = await asyncio.to_thread(
-                login_user,
-                cfg.storage_dir,
-                payload,
-                session_ttl_seconds=cfg.session_ttl_seconds,
-            )
+        raw_token, body = await _run_auth_bounded(
+            login_user,
+            cfg.storage_dir,
+            payload,
+            session_ttl_seconds=cfg.session_ttl_seconds,
+        )
         response = JSONResponse(
             status_code=200,
             content=body,

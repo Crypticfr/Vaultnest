@@ -63,6 +63,40 @@ def _read_proc_cpu_seconds(pid: int) -> float:
     return ticks / os.sysconf("SC_CLK_TCK")
 
 
+def _read_system_cpu_ticks() -> tuple[int, int]:
+    """Return (busy_ticks, total_ticks) from /proc/stat for total system CPU%."""
+    first = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+    parts = [int(v) for v in first.split()[1:]]
+    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+    total = sum(parts)
+    return total - idle, total
+
+
+def _format_cpu_pair(cpu_delta: float, wall_s: float, n_cores: int) -> str:
+    """Format process CPU% (100% = 1 core) and normalized system CPU% honestly."""
+    min_reliable_s = 0.05  # 5 clock ticks at 100 Hz SC_CLK_TCK
+    if wall_s < min_reliable_s or cpu_delta < 0:
+        return "N/A (too short)"
+    if cpu_delta == 0.0:
+        return "<res (0 ticks)"
+    proc_pct = (cpu_delta / wall_s) * 100.0
+    sys_pct = proc_pct / max(1, n_cores)
+    return f"proc {proc_pct:5.1f}% / sys {sys_pct:4.1f}%"
+
+
+def _p95(values: list[float]) -> float:
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1)))))
+    return ordered[idx]
+
+
+def _fmt_lat(values: list[float], unit: str = "ms") -> str:
+    med = statistics.median(values)
+    if len(values) >= 5:
+        return f"median {med:.3f} {unit}, p95 {_p95(values):.3f} {unit} (n={len(values)})"
+    return f"median {med:.3f} {unit} (n={len(values)})"
+
+
 def _read_proc_rss_mib(pid: int) -> tuple[float, float]:
     rss_kb = 0.0
     hwm_kb = 0.0
@@ -356,10 +390,10 @@ def _bench_sqlite(tmp_root: Path) -> None:
             db.get_user_used_bytes(conn, owner)
             sum_ms.append((time.perf_counter() - ts) * 1000)
 
-    print(f"  connect() median (50x):    {statistics.median(connect_ms):.3f} ms")
-    print(f"  list_files(200) median:    {statistics.median(list_ms):.3f} ms")
-    print(f"  find_file() median:        {statistics.median(find_ms):.3f} ms")
-    print(f"  SUM(used_bytes) median:    {statistics.median(sum_ms):.3f} ms")
+    print(f"  connect() latency:         {_fmt_lat(connect_ms)}")
+    print(f"  list_files(200) latency:   {_fmt_lat(list_ms)}")
+    print(f"  find_file() latency:       {_fmt_lat(find_ms)}")
+    print(f"  SUM(used_bytes) latency:   {_fmt_lat(sum_ms)}")
 
     # Measure commit_staged_enc() hold time under single & 4-user concurrent commits
     import io
@@ -413,8 +447,9 @@ def _bench_sqlite(tmp_root: Path) -> None:
         for f in futs:
             f.result()
     wall_ms = (time.perf_counter() - t_wall) * 1000
-    print(f"  add_file_stream sequential (10x): median {statistics.median(seq_ms):.2f} ms")
-    print(f"  add_file_stream 4-user (20x):     median {statistics.median(conc_ms):.2f} ms | wall {wall_ms:.1f} ms")
+    conc_rps = len(conc_ms) / (wall_ms / 1000.0)
+    print(f"  add_file_stream seq:       {_fmt_lat(seq_ms)}")
+    print(f"  add_file_stream 4-user:    {_fmt_lat(conc_ms)} | throughput {conc_rps:.1f} commits/s | wall {wall_ms:.1f} ms")
 
 
 def main() -> int:
@@ -455,13 +490,27 @@ def main() -> int:
             _wait_for_server(proc, port)
             pid = proc.pid
 
-            # Idle CPU over 1.0 s
+            n_cores = os.cpu_count() or 1
+            # Idle CPU over 1.0 s (process CPU vs total system CPU)
             cpu0 = _read_proc_cpu_seconds(pid)
+            sys_busy0, sys_total0 = _read_system_cpu_ticks()
+            t_idle0 = time.monotonic()
             time.sleep(1.0)
+            dt_idle = time.monotonic() - t_idle0
             cpu1 = _read_proc_cpu_seconds(pid)
+            sys_busy1, sys_total1 = _read_system_cpu_ticks()
+            sys_total_pct = (
+                ((sys_busy1 - sys_busy0) / (sys_total1 - sys_total0)) * 100.0
+                if sys_total1 > sys_total0
+                else 0.0
+            )
             rss0, hwm0 = _read_proc_rss_mib(pid)
-            print("\n[Server idle]")
-            print(f"  Idle CPU (1s): {(cpu1 - cpu0) * 100:.2f}% | RSS: {rss0:.1f} MiB | Peak RSS: {hwm0:.1f} MiB")
+            print("\n[Server idle (1.0s window)]")
+            print(
+                f"  Process CPU: {_format_cpu_pair(cpu1 - cpu0, dt_idle, n_cores)} | "
+                f"Total system CPU: {sys_total_pct:.1f}% | "
+                f"Current RSS: {rss0:.1f} MiB | Lifetime peak RSS (VmHWM): {hwm0:.1f} MiB"
+            )
 
             # Auth latency
             reg_body, _, ak = _make_register_body("bench_alice")
@@ -502,17 +551,21 @@ def main() -> int:
                 + ((max_upload_bytes + CHUNK_SIZE - 1) // CHUNK_SIZE) * OVERHEAD_PER_CHUNK
             )
             sizes = [
-                ("1 MiB", 1 * 1024 * 1024),
-                ("10 MiB", 10 * 1024 * 1024),
-                ("50 MiB", 50 * 1024 * 1024),
-                (f"Near {args.max_upload_mib} MiB limit", near_limit_bytes),
+                (label, sz)
+                for label, sz in [
+                    ("1 MiB", 1 * 1024 * 1024),
+                    ("10 MiB", 10 * 1024 * 1024),
+                    ("50 MiB", 50 * 1024 * 1024),
+                ]
+                if sz + CONTAINER_HEADER_BYTES <= max_upload_bytes
             ]
-            print("\n[Server streaming upload / download (server CPU% & RSS)]")
+            sizes.append((f"Near {args.max_upload_mib} MiB limit", near_limit_bytes))
+            print("\n[Server streaming upload / download (proc = 1 core=100%, sys = all cores=100%)]")
             for label, payload_size in sizes:
                 up_rates = []
-                up_cpus = []
+                up_cpu_notes = []
                 dl_rates = []
-                dl_cpus = []
+                dl_cpu_notes = []
                 for _ in range(args.runs):
                     fid = secrets.token_hex(16)
                     c0 = _read_proc_cpu_seconds(pid)
@@ -523,7 +576,7 @@ def main() -> int:
                     assert st == 201, f"Upload failed: {st}"
                     mib = enc_total / (1024 * 1024)
                     up_rates.append(mib / dt)
-                    up_cpus.append(((c1 - c0) / dt) * 100.0)
+                    up_cpu_notes.append(_format_cpu_pair(c1 - c0, dt, n_cores))
 
                     c0 = _read_proc_cpu_seconds(pid)
                     t0 = time.perf_counter()
@@ -532,7 +585,7 @@ def main() -> int:
                     c1 = _read_proc_cpu_seconds(pid)
                     assert st == 200 and dl_total == enc_total
                     dl_rates.append((dl_total / (1024 * 1024)) / dt)
-                    dl_cpus.append(((c1 - c0) / dt) * 100.0)
+                    dl_cpu_notes.append(_format_cpu_pair(c1 - c0, dt, n_cores))
 
                     st, _, _ = _http_json(port, "DELETE", f"/files/{fid}", cookie=cookie)
                     assert st == 200
@@ -540,10 +593,10 @@ def main() -> int:
                 rss, hwm = _read_proc_rss_mib(pid)
                 print(
                     f"  {label:<20} | UP {statistics.median(up_rates):6.1f} MiB/s "
-                    f"(CPU {statistics.median(up_cpus):5.1f}%) | "
+                    f"({up_cpu_notes[-1]}) | "
                     f"DL {statistics.median(dl_rates):6.1f} MiB/s "
-                    f"(CPU {statistics.median(dl_cpus):5.1f}%) | "
-                    f"Peak RSS {hwm:.1f} MiB"
+                    f"({dl_cpu_notes[-1]}) | "
+                    f"RSS {rss:.1f} MiB / Lifetime peak RSS {hwm:.1f} MiB"
                 )
 
             # Concurrent multi-user HTTP uploads
@@ -569,8 +622,16 @@ def main() -> int:
             assert all(st == 201 for st, _ in results)
             latencies = [ms for _, ms in results]
             rss_end, hwm_end = _read_proc_rss_mib(pid)
+            conc_mib_s = (len(results) * 1.0) / (conc_wall / 1000.0)
+            conc_rps = len(results) / (conc_wall / 1000.0)
             print("\n[Concurrent HTTP uploads (4 users x 1 MiB simultaneously)]")
-            print(f"  Wall: {conc_wall:.1f} ms | Median req: {statistics.median(latencies):.1f} ms | RSS: {rss_end:.1f} MiB | Peak RSS: {hwm_end:.1f} MiB")
+            print(
+                f"  Throughput: {conc_mib_s:.1f} MiB/s ({conc_rps:.1f} req/s) | "
+                f"Latency: {_fmt_lat(latencies)} | Wall: {conc_wall:.1f} ms"
+            )
+            print(
+                f"  Current RSS: {rss_end:.1f} MiB | Lifetime peak RSS (VmHWM): {hwm_end:.1f} MiB"
+            )
         finally:
             proc.terminate()
             try:

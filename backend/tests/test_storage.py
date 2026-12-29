@@ -1436,6 +1436,177 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         self.assertTrue((paths.files_dir / f"{fid_after}.enc").exists())
         self.assertTrue((paths.files_dir / f"{fid_after}.meta.json").exists())
 
+    # --- P0 regression tests: 3-state post-commit verification ---
+
+    def test_post_commit_connection_closed_preserves_committed_files(self) -> None:
+        """Test A: Successful commit followed by closed connection must never delete files."""
+        import io
+        from contextlib import contextmanager
+
+        paths = get_storage_paths(self.storage_dir)
+        # Seed an unrelated file to confirm it stays untouched.
+        other_id, other_enc, other_meta, other_eb, other_mb = self._write_pair()
+        add_file(other_enc, other_meta, storage_dir=self.storage_dir, owner_id=self.owner_id)
+
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc_container(fid, payload=b"critical-user-data-123456")
+        meta_bytes = make_meta_bytes(fid)
+        real_tx = db.write_transaction
+
+        @contextmanager
+        def raise_after_commit_and_close(conn: sqlite3.Connection):
+            with real_tx(conn):
+                yield
+            conn.close()
+            raise RuntimeError("simulated post-commit connection failure")
+
+        with mock.patch.object(db, "write_transaction", side_effect=raise_after_commit_and_close):
+            with self.assertRaises(RuntimeError) as ctx:
+                add_file_stream(
+                    io.BytesIO(enc_bytes),
+                    meta_bytes,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+        self.assertIn("simulated post-commit connection failure", str(ctx.exception))
+
+        enc_path = paths.files_dir / f"{fid}.enc"
+        meta_path = paths.files_dir / f"{fid}.meta.json"
+        self.assertTrue(enc_path.exists(), "Committed .enc was wrongly deleted!")
+        self.assertTrue(meta_path.exists(), "Committed .meta.json was wrongly deleted!")
+        self.assertEqual(enc_path.read_bytes(), enc_bytes)
+        self.assertEqual(meta_path.read_bytes(), meta_bytes)
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+
+        with closing(db.connect(self.storage_dir)) as fresh:
+            row = db.find_file(fresh, fid, owner_id=self.owner_id)
+            self.assertIsNotNone(row)
+            assert row is not None
+            self.assertEqual(row["sha256"], hashlib.sha256(enc_bytes).hexdigest())
+            self.assertEqual(row["meta_sha256"], hashlib.sha256(meta_bytes).hexdigest())
+            self.assertEqual(
+                db.get_user_used_bytes(fresh, self.owner_id),
+                len(enc_bytes) + len(meta_bytes) + len(other_eb) + len(other_mb),
+            )
+
+        # Retrieval succeeds and unrelated file is untouched.
+        got = get_file(fid, self.out_dir, storage_dir=self.storage_dir, owner_id=self.owner_id)
+        self.assertEqual(got.enc_path.read_bytes(), enc_bytes)
+        self.assertEqual(got.meta_path.read_bytes(), meta_bytes)
+        self.assertEqual((paths.files_dir / f"{other_id}.enc").read_bytes(), other_eb)
+        self.assertEqual((paths.files_dir / f"{other_id}.meta.json").read_bytes(), other_mb)
+
+    def test_post_commit_unverifiable_outcome_preserves_files_and_logs(self) -> None:
+        """Test B: UNKNOWN commit state preserves files, surfaces error, and logs safely."""
+        import io
+        from contextlib import contextmanager
+
+        paths = get_storage_paths(self.storage_dir)
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc_container(fid, payload=b"secret-plaintext-never-log")
+        meta_bytes = make_meta_bytes(fid)
+        real_tx = db.write_transaction
+        real_find = db.find_file
+        in_post_commit = False
+
+        @contextmanager
+        def raise_after_commit_and_close(conn: sqlite3.Connection):
+            nonlocal in_post_commit
+            with real_tx(conn):
+                yield
+            conn.close()
+            in_post_commit = True
+            raise RuntimeError("simulated post-commit failure with db outage")
+
+        def fail_lookup(*args: object, **kwargs: object) -> object:
+            if in_post_commit:
+                raise sqlite3.OperationalError("database unavailable during verification")
+            return real_find(*args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(db, "write_transaction", side_effect=raise_after_commit_and_close), \
+             mock.patch.object(db, "find_file", side_effect=fail_lookup), \
+             self.assertLogs("vaultnest_storage.storage", level="CRITICAL") as log_ctx:
+            with self.assertRaises(RuntimeError) as ctx:
+                add_file_stream(
+                    io.BytesIO(enc_bytes),
+                    meta_bytes,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+
+        self.assertIn("simulated post-commit failure with db outage", str(ctx.exception))
+        # Published files must stay intact rather than risking data loss.
+        self.assertTrue((paths.files_dir / f"{fid}.enc").exists())
+        self.assertTrue((paths.files_dir / f"{fid}.meta.json").exists())
+        self.assertEqual((paths.files_dir / f"{fid}.enc").read_bytes(), enc_bytes)
+        self.assertEqual((paths.files_dir / f"{fid}.meta.json").read_bytes(), meta_bytes)
+        joined = "\n".join(log_ctx.output)
+        self.assertIn(fid, joined)
+        self.assertIn("UNKNOWN", joined)
+        self.assertNotIn("secret-plaintext-never-log", joined)
+
+    def test_confirmed_rollback_cleans_up_published_files_and_keeps_accounting(self) -> None:
+        """Test C: Confirmed pre-commit rollback removes published files and temp files."""
+        import io
+        from contextlib import contextmanager
+
+        paths = get_storage_paths(self.storage_dir)
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc_container(fid, payload=b"rollback-data")
+        meta_bytes = make_meta_bytes(fid)
+
+        @contextmanager
+        def fail_before_commit(conn: sqlite3.Connection):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                raise RuntimeError("simulated failure before commit")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+        with mock.patch.object(db, "write_transaction", side_effect=fail_before_commit):
+            with self.assertRaises(RuntimeError):
+                add_file_stream(
+                    io.BytesIO(enc_bytes),
+                    meta_bytes,
+                    storage_dir=self.storage_dir,
+                    owner_id=self.owner_id,
+                )
+
+        self.assertFalse((paths.files_dir / f"{fid}.enc").exists())
+        self.assertFalse((paths.files_dir / f"{fid}.meta.json").exists())
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+        with closing(db.connect(self.storage_dir)) as fresh:
+            self.assertIsNone(db.find_file(fresh, fid))
+            self.assertEqual(db.get_user_used_bytes(fresh, self.owner_id), 0)
+
+    def test_normal_upload_does_not_run_fallback_verification_or_extra_connects(self) -> None:
+        """Test D: Successful upload performs zero recovery lookups or extra DB connections."""
+        import io
+
+        fid = secrets.token_hex(16)
+        enc_bytes = make_enc_container(fid, payload=b"happy-path")
+        meta_bytes = make_meta_bytes(fid)
+        real_connect = db.connect
+        real_find = db.find_file
+
+        with mock.patch.object(db, "connect", wraps=real_connect) as spy_connect, \
+             mock.patch.object(db, "find_file", wraps=real_find) as spy_find:
+            rec = add_file_stream(
+                io.BytesIO(enc_bytes),
+                meta_bytes,
+                storage_dir=self.storage_dir,
+                owner_id=self.owner_id,
+            )
+
+        self.assertEqual(rec.file_id, fid)
+        # 1 connect in fast-fail pre-check + 1 connect in commit_staged_enc; no recovery connect.
+        self.assertEqual(spy_connect.call_count, 2)
+        # 1 find_file in fast-fail pre-check + 1 duplicate check inside commit_staged_enc; no recovery lookup.
+        self.assertEqual(spy_find.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
