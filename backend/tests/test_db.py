@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -16,9 +17,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from vaultnest_storage import db  # noqa: E402
 from vaultnest_storage.db import (  # noqa: E402
+    SCHEMA_VERSION,
+    MigrationError,
     connect,
     delete_file,
     find_file,
+    init_db,
     insert_file,
     list_files,
 )
@@ -57,6 +61,7 @@ class VaultNestDbTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.db_dir = Path(self._tmp.name) / "nested" / "storage"
+        init_db(self.db_dir)
         self.conn = connect(self.db_dir)
         self.owner_id = "0123456789abcdef0123456789abcdef"
         create_test_user(self.conn, self.owner_id, "alice")
@@ -66,10 +71,103 @@ class VaultNestDbTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_connect_creates_db_and_empty_queries(self) -> None:
-        self.assertTrue((self.db_dir / "vaultnest.db").exists())
+        db_path = self.db_dir / "vaultnest.db"
+        self.assertTrue(db_path.exists())
+        self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+        self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("PRAGMA synchronous").fetchone()[0], 2)  # FULL
         self.assertEqual(list_files(self.conn), [])
         self.assertIsNone(find_file(self.conn, "a" * 32))
         self.assertFalse(delete_file(self.conn, "a" * 32))
+
+        # connect() must refuse an uninitialized dir without creating a file.
+        missing_dir = Path(self._tmp.name) / "uninit"
+        missing_dir.mkdir()
+        with self.assertRaises(sqlite3.OperationalError):
+            connect(missing_dir)
+        self.assertFalse((missing_dir / "vaultnest.db").exists())
+
+    def test_migrations_and_schema_version_guards(self) -> None:
+        def _make_v1_db(path: Path, with_row: bool) -> None:
+            path.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path / "vaultnest.db")) as legacy:
+                with legacy:
+                    legacy.execute(
+                        """
+                        CREATE TABLE files (
+                            file_id     TEXT PRIMARY KEY CHECK (length(file_id) = 32 AND file_id NOT GLOB '*[^0-9a-f]*'),
+                            stored_size INTEGER NOT NULL CHECK (stored_size > 0),
+                            sha256      TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+                            meta_size   INTEGER NOT NULL CHECK (meta_size > 0),
+                            meta_sha256 TEXT NOT NULL CHECK (length(meta_sha256) = 64 AND meta_sha256 NOT GLOB '*[^0-9a-f]*'),
+                            uploaded_at TEXT NOT NULL
+                        ) STRICT
+                        """
+                    )
+                    if with_row:
+                        legacy.execute(
+                            "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
+                            ("1" * 32, 120, "a" * 64, 55, "b" * 64, "2026-12-20T00:00:00Z"),
+                        )
+
+        # 1. Empty v1 DB upgrades automatically to v2.
+        empty_v1 = Path(self._tmp.name) / "empty_v1"
+        _make_v1_db(empty_v1, with_row=False)
+        init_db(empty_v1)
+        c = connect(empty_v1)
+        try:
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            cols = {row[1] for row in c.execute("PRAGMA table_info(files)").fetchall()}
+            self.assertIn("owner_id", cols)
+        finally:
+            c.close()
+
+        # 2. Non-empty v1 DB refuses migration without explicit owner_id.
+        data_v1 = Path(self._tmp.name) / "data_v1"
+        _make_v1_db(data_v1, with_row=True)
+        with self.assertRaises(MigrationError):
+            init_db(data_v1)
+
+        # 3. Non-empty v1 DB refuses nonexistent owner_id and leaves files intact.
+        with self.assertRaises(MigrationError):
+            init_db(data_v1, legacy_owner_id=self.owner_id)
+        with closing(sqlite3.connect(data_v1 / "vaultnest.db")) as check:
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+            self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 0)
+
+        # 4. Creating the target user then migrating succeeds and assigns ownership.
+        with closing(sqlite3.connect(data_v1 / "vaultnest.db")) as seed:
+            seed.row_factory = sqlite3.Row
+            create_test_user(seed, self.owner_id, "alice")
+        init_db(data_v1, legacy_owner_id=self.owner_id)
+        with closing(connect(data_v1)) as c:
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            rows = list_files(c, owner_id=self.owner_id)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["file_id"], "1" * 32)
+            self.assertEqual(rows[0]["owner_id"], self.owner_id)
+            self.assertEqual(rows[0]["stored_size"], 120)
+
+        # 5. Pre-versioned v2 DB (has owner_id, user_version=0) gets stamped to SCHEMA_VERSION.
+        pre_v2 = Path(self._tmp.name) / "pre_v2"
+        init_db(pre_v2)
+        with closing(sqlite3.connect(pre_v2 / "vaultnest.db")) as stamp:
+            with stamp:
+                stamp.execute("PRAGMA user_version = 0")
+        init_db(pre_v2)
+        with closing(connect(pre_v2)) as c:
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+
+        # 6. Newer schema version is rejected instead of downgraded/corrupted.
+        future_dir = Path(self._tmp.name) / "future_db"
+        init_db(future_dir)
+        with closing(sqlite3.connect(future_dir / "vaultnest.db")) as bump:
+            with bump:
+                bump.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 10}")
+        with self.assertRaises(MigrationError):
+            init_db(future_dir)
 
     def test_insert_list_ordering_and_find(self) -> None:
         id_early = "0" * 32

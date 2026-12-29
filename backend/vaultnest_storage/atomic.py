@@ -1,7 +1,7 @@
 """Atomic file operations, directory fsync, streaming copy-and-hash, and temp-file tracking.
 
 Design notes:
-- Requires Python 3.10+.
+- Requires Python 3.11+.
 - Signal handlers are intentionally NOT installed here because frameworks like
   Uvicorn manage process signals themselves. Callers such as cli.py should
   register SIGINT/SIGTERM handlers that invoke cleanup_active_temp_files().

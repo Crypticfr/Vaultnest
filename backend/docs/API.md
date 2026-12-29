@@ -87,7 +87,7 @@ The server never receives passwords, `wrapKey`, or `masterKey`. Client `authKey`
 | `POST /auth/logout` | Optional | Deletes session row from SQLite and clears `vn_session` cookie. |
 | `GET /auth/me` | Required | Returns `{accountId, username, quotaBytes, usedBytes, indexVersion}`. |
 
-Every `/files` endpoint below requires a valid `vn_session` cookie and scopes queries strictly to `owner_id`. Requesting or deleting another user's `fileId` (or an unowned leftover) returns `404 Not Found`.
+Every `/files` endpoint below requires a valid `vn_session` cookie and scopes queries strictly to `owner_id`. Requesting or deleting another user's `fileId` (or an unowned leftover) returns `404 Not Found`. At startup, `create_app()` calls `db.init_db()` once (creating `vaultnest.db`, enabling WAL + `0o600` permissions, and running migrations); quota enforcement during `POST /files` uses a short SQLite `BEGIN IMMEDIATE` transaction so concurrent uploads cannot exceed `quotaBytes`.
 
 ## 6. File Endpoints & `curl` Examples
 

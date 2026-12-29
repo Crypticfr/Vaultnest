@@ -105,6 +105,8 @@ def _clear_session_cookie(response: JSONResponse, cfg: ApiSettings) -> None:
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
     """Create and configure the VaultNest storage FastAPI app."""
     cfg = settings if settings is not None else ApiSettings.from_env()
+    # Initialize storage dir, WAL mode, 0600 perms, and schema migrations once at startup.
+    db.init_db(cfg.storage_dir)
     app = FastAPI(
         title="VaultNest Storage API",
         version="0.2.0",

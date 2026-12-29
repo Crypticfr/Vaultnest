@@ -1,4 +1,4 @@
-"""unittest suite for the VaultNest Python opaque storage layer (Python 3.10+)."""
+"""unittest suite for the VaultNest Python opaque storage layer (Python 3.11+)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from vaultnest_storage import (  # noqa: E402
     delete_file,
     get_file,
     get_storage_paths,
+    import_legacy_records,
     iter_verified_enc_chunks,
     list_files,
     load_record_and_paths,
@@ -111,6 +112,7 @@ def create_test_owner(
             "ciphertext": base64.b64encode(b"c" * 48).decode("ascii"),
         }
     )
+    db.init_db(storage_dir)
     with closing(db.connect(storage_dir)) as conn:
         if db.find_user_by_id(conn, uid) is None:
             db.create_user(
@@ -965,6 +967,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
             meta_size: int,
             meta_sha256: str,
             uploaded_at: str,
+            **kwargs: object,
         ) -> None:
             nonlocal delete_thread
             if delete_thread is None:
@@ -979,7 +982,15 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                 # Give the deleter a moment to either race ahead (bug) or block on flock (fix).
                 delete_thread.join(timeout=0.15)
             real_insert(
-                conn, file_id, owner_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at
+                conn,
+                file_id,
+                owner_id,
+                stored_size,
+                sha256,
+                meta_size,
+                meta_sha256,
+                uploaded_at,
+                **kwargs,  # type: ignore[arg-type]
             )
 
         with mock.patch.object(db, "insert_file", side_effect=trigger_delete_before_insert):
@@ -1023,6 +1034,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
             meta_size: int,
             meta_sha256: str,
             uploaded_at: str,
+            **kwargs: object,
         ) -> None:
             nonlocal del_proc
             if del_proc is None:
@@ -1039,7 +1051,15 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                 except subprocess.TimeoutExpired:
                     pass
             real_insert(
-                conn, file_id, owner_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at
+                conn,
+                file_id,
+                owner_id,
+                stored_size,
+                sha256,
+                meta_size,
+                meta_sha256,
+                uploaded_at,
+                **kwargs,  # type: ignore[arg-type]
             )
 
         with mock.patch.object(db, "insert_file", side_effect=trigger_proc_delete_before_insert):
@@ -1115,6 +1135,135 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
             delete_file(orphan, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "FILE_NOT_FOUND")
         self.assertTrue((paths.files_dir / f"{orphan}.enc").exists())
+
+    def test_concurrent_uploads_cannot_exceed_quota(self) -> None:
+        import io
+        import threading
+
+        # Quota 1,500 B; each upload is 1,069 B (enc + meta) -> only 1 may succeed.
+        quota_owner = create_test_owner(
+            self.storage_dir, username="racer", quota_bytes=1500
+        )
+        # Pick two IDs guaranteed to hash to DIFFERENT flock buckets (00 vs ff).
+        id1 = "00" + secrets.token_hex(15)
+        id2 = "ff" + secrets.token_hex(15)
+        meta1 = make_meta_bytes(id1)
+        meta2 = make_meta_bytes(id2)
+        self.assertEqual(len(meta1), len(meta2))
+        enc_payload = b"x" * (1069 - len(meta1) - 25)
+        enc1 = make_enc_container(id1, payload=enc_payload)
+        enc2 = make_enc_container(id2, payload=enc_payload)
+        self.assertEqual(len(enc1) + len(meta1), 1069)
+        self.assertEqual(len(enc2) + len(meta2), 1069)
+
+        barrier = threading.Barrier(2, timeout=5.0)
+        outcomes: list[str] = []
+        outcomes_lock = threading.Lock()
+
+        def _worker(enc: bytes, meta: bytes) -> None:
+            try:
+                add_file_stream(
+                    io.BytesIO(enc),
+                    meta,
+                    storage_dir=self.storage_dir,
+                    owner_id=quota_owner,
+                )
+                result = "OK"
+            except StorageError as exc:
+                result = exc.code
+            with outcomes_lock:
+                outcomes.append(result)
+
+        # NOTE: Do NOT stall both threads at the barrier inside BEGIN IMMEDIATE
+        # (that would deadlock waiting for the other to release the SQLite lock).
+        # Instead synchronize right BEFORE commit_staged_enc() so both race into
+        # BEGIN IMMEDIATE simultaneously across different flock buckets.
+        real_commit = storage.commit_staged_enc
+
+        def sync_before_commit(*args: object, **kwargs: object) -> object:
+            barrier.wait()
+            return real_commit(*args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(storage, "commit_staged_enc", side_effect=sync_before_commit):
+            t1 = threading.Thread(target=_worker, args=(enc1, meta1))
+            t2 = threading.Thread(target=_worker, args=(enc2, meta2))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            self.assertFalse(t1.is_alive() or t2.is_alive(), "upload thread timed out")
+
+        self.assertEqual(sorted(outcomes), ["OK", "QUOTA_EXCEEDED"])
+        with closing(db.connect(self.storage_dir)) as conn:
+            used = db.get_user_used_bytes(conn, quota_owner)
+        self.assertEqual(used, 1069)
+        paths = get_storage_paths(self.storage_dir)
+        stored_encs = list(paths.files_dir.glob("*.enc"))
+        stored_metas = list(paths.files_dir.glob("*.meta.json"))
+        self.assertEqual(len(stored_encs), 1)
+        self.assertEqual(len(stored_metas), 1)
+        self.assertEqual(list(paths.files_dir.glob("*.tmp")), [])
+
+    def test_import_legacy_records(self) -> None:
+        paths = get_storage_paths(self.storage_dir)
+        paths.files_dir.mkdir(parents=True, exist_ok=True)
+        paths.records_dir.mkdir(parents=True, exist_ok=True)
+
+        # Valid legacy entry
+        good_id = secrets.token_hex(16)
+        good_enc = make_enc_container(good_id, payload=b"legacy-data")
+        good_meta = make_meta_bytes(good_id)
+        (paths.files_dir / f"{good_id}.enc").write_bytes(good_enc)
+        (paths.files_dir / f"{good_id}.meta.json").write_bytes(good_meta)
+        (paths.records_dir / f"{good_id}.server.json").write_bytes(
+            json.dumps(
+                {
+                    "fileId": good_id,
+                    "storedSize": len(good_enc),
+                    "sha256": hashlib.sha256(good_enc).hexdigest(),
+                    "metaSize": len(good_meta),
+                    "metaSha256": hashlib.sha256(good_meta).hexdigest(),
+                    "uploadedAt": "2026-12-20T00:00:00Z",
+                }
+            ).encode("utf-8")
+        )
+
+        # Corrupted legacy entry (bad sha256)
+        bad_id = secrets.token_hex(16)
+        bad_enc = make_enc_container(bad_id, payload=b"bad")
+        bad_meta = make_meta_bytes(bad_id)
+        (paths.files_dir / f"{bad_id}.enc").write_bytes(bad_enc)
+        (paths.files_dir / f"{bad_id}.meta.json").write_bytes(bad_meta)
+        (paths.records_dir / f"{bad_id}.server.json").write_bytes(
+            json.dumps(
+                {
+                    "fileId": bad_id,
+                    "storedSize": len(bad_enc),
+                    "sha256": "0" * 64,
+                    "metaSize": len(bad_meta),
+                    "metaSha256": hashlib.sha256(bad_meta).hexdigest(),
+                    "uploadedAt": "2026-12-20T00:00:01Z",
+                }
+            ).encode("utf-8")
+        )
+
+        # First import: 1 imported, 0 skipped, 1 error.
+        res1 = import_legacy_records(self.storage_dir, owner_id=self.owner_id)
+        self.assertEqual(res1.imported, 1)
+        self.assertEqual(res1.skipped_duplicates, 0)
+        self.assertEqual(len(res1.errors), 1)
+        self.assertEqual(res1.errors[0].code, "CORRUPTED_FILE")
+        self.assertEqual(
+            [r.file_id for r in list_files(self.storage_dir, owner_id=self.owner_id)],
+            [good_id],
+        )
+
+        # Second import: valid entry skipped as duplicate, legacy file preserved.
+        res2 = import_legacy_records(self.storage_dir, owner_id=self.owner_id)
+        self.assertEqual(res2.imported, 0)
+        self.assertEqual(res2.skipped_duplicates, 1)
+        self.assertEqual(len(res2.errors), 1)
+        self.assertTrue((paths.records_dir / f"{good_id}.server.json").exists())
 
 
 if __name__ == "__main__":

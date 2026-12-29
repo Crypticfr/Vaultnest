@@ -1,10 +1,11 @@
-"""Public exports for VaultNest's opaque storage layer (Python 3.10+, stdlib only)."""
+"""Public exports for VaultNest's opaque storage layer (Python 3.11+, stdlib only)."""
 
 from .atomic import BUFFER_SIZE, StorageError, cleanup_active_temp_files
 from .storage import (
     DEFAULT_STORAGE_DIR,
     DeleteResult,
     GetResult,
+    ImportResult,
     RecordError,
     StoragePaths,
     add_file,
@@ -13,6 +14,7 @@ from .storage import (
     delete_file,
     get_file,
     get_storage_paths,
+    import_legacy_records,
     iter_verified_enc_chunks,
     list_files,
     load_record_and_paths,
@@ -39,6 +41,7 @@ __all__ = [
     "DeleteResult",
     "FORMAT_VERSION",
     "GetResult",
+    "ImportResult",
     "MAX_META_BYTES",
     "RecordError",
     "ServerRecord",
@@ -51,6 +54,7 @@ __all__ = [
     "delete_file",
     "get_file",
     "get_storage_paths",
+    "import_legacy_records",
     "iter_verified_enc_chunks",
     "list_files",
     "load_record_and_paths",

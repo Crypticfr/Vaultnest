@@ -300,6 +300,51 @@ class VaultNestApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/files/{fid}").content, enc_bytes)
         self.assertEqual(self.client.get(f"/files/{fid}/meta").content, meta_bytes)
 
+    def test_concurrent_api_uploads_respect_quota(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        racer = TestClient(self.app, base_url="http://127.0.0.1:8000")
+        try:
+            racer_payload, racer_id, _ = make_register_payload("racer")
+            self.assertEqual(racer.post("/auth/register", json=racer_payload).status_code, 201)
+            racer_cookie = racer.cookies.get(SESSION_COOKIE_NAME)
+            assert racer_cookie is not None
+
+            with closing(db.connect(self.storage_dir)) as conn:
+                with conn:
+                    conn.execute(
+                        "UPDATE users SET quota_bytes = 1500 WHERE user_id = ?",
+                        (racer_id,),
+                    )
+
+            id1 = "00" + secrets.token_hex(15)
+            id2 = "ff" + secrets.token_hex(15)
+            meta1 = make_meta(id1)
+            meta2 = make_meta(id2)
+            payload_bytes = b"q" * (1069 - len(meta1) - 25)
+            enc1 = make_enc(id1, payload=payload_bytes)
+            enc2 = make_enc(id2, payload=payload_bytes)
+
+            def _post_one(fid: str, enc_b: bytes, meta_b: bytes) -> int:
+                with TestClient(self.app, base_url="http://127.0.0.1:8000") as c:
+                    c.cookies.set(SESSION_COOKIE_NAME, racer_cookie)
+                    body, ct = build_multipart_body(
+                        [("enc", f"{fid}.enc", enc_b), ("meta", f"{fid}.meta.json", meta_b)]
+                    )
+                    resp = c.post("/files", content=body, headers={"Content-Type": ct})
+                    return resp.status_code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_post_one, id1, enc1, meta1)
+                f2 = pool.submit(_post_one, id2, enc2, meta2)
+                statuses = sorted([f1.result(timeout=10), f2.result(timeout=10)])
+
+            self.assertEqual(statuses, [201, 507])
+            with closing(db.connect(self.storage_dir)) as conn:
+                self.assertEqual(db.get_user_used_bytes(conn, racer_id), 1069)
+        finally:
+            racer.close()
+
     def test_login_rate_limiting_and_expired_session(self) -> None:
         rl_app = create_app(
             ApiSettings(
