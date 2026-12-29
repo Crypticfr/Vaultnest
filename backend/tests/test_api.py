@@ -820,6 +820,89 @@ class VaultNestApiTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_auth_semaphore_released_when_cancelled_while_queued(self) -> None:
+        """Cancelling a queued auth worker before it starts must not leak the slot."""
+        import concurrent.futures
+        import threading
+        from unittest import mock
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            tiny_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            loop.set_default_executor(tiny_pool)
+            s_dir = self.root / "queued_cancel_storage"
+            c_app = create_app(
+                ApiSettings(
+                    storage_dir=s_dir,
+                    allow_signup=True,
+                    max_concurrent_auth=1,
+                    login_rate_limit=20,
+                    ip_rate_limit=20,
+                )
+            )
+            login_route = next(
+                r.endpoint for r in c_app.routes if getattr(r, "path", None) == "/auth/login"
+            )
+
+            blocker_started = threading.Event()
+            release_blocker = threading.Event()
+            worker_calls: list[str] = []
+
+            def _blocker() -> None:
+                blocker_started.set()
+                release_blocker.wait(timeout=5.0)
+
+            def _tracked_login(*_args: object, **_kwargs: object) -> tuple[str, dict[str, object]]:
+                worker_calls.append("ran")
+                return "tok", {"accountId": "0" * 32, "username": "alice"}
+
+            class _FakeReq:
+                client = type("C", (), {"host": "127.0.0.1"})()
+                headers: dict[str, str] = {}
+
+                async def stream(self):
+                    yield b'{"username":"alice","authKey":"' + b"A" * 44 + b'"}'
+
+            blocker_fut = loop.run_in_executor(None, _blocker)
+            self.assertTrue(blocker_started.wait(timeout=2.0))
+
+            try:
+                with mock.patch("vaultnest_api.app.login_user", side_effect=_tracked_login):
+                    # Task 1 acquires the semaphore and queues behind _blocker.
+                    task1 = asyncio.create_task(login_route(_FakeReq()))
+                    await asyncio.sleep(0.05)
+                    self.assertTrue(c_app.state.auth_semaphore.locked())
+                    self.assertEqual(worker_calls, [])
+
+                    # Cancel while still queued (worker has NOT started).
+                    task1.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task1
+
+                    # Slot MUST be released immediately even while pool is still blocked.
+                    self.assertFalse(c_app.state.auth_semaphore.locked())
+                    self.assertEqual(c_app.state.auth_semaphore._value, 1)
+
+                    # Unblock pool: cancelled task 1 must skip login_user cleanly.
+                    release_blocker.set()
+                    await blocker_fut
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(worker_calls, [])
+                    self.assertFalse(c_app.state.auth_semaphore.locked())
+                    self.assertEqual(c_app.state.auth_semaphore._value, 1)
+
+                    # Subsequent login succeeds and releases slot cleanly.
+                    resp2 = await asyncio.wait_for(login_route(_FakeReq()), timeout=5.0)
+                    self.assertEqual(resp2.status_code, 200)
+                    self.assertEqual(worker_calls, ["ran"])
+                    self.assertFalse(c_app.state.auth_semaphore.locked())
+                    self.assertEqual(c_app.state.auth_semaphore._value, 1)
+            finally:
+                release_blocker.set()
+                tiny_pool.shutdown(wait=True)
+
+        asyncio.run(_run())
+
 
 def db_busy_storage_error():
     from vaultnest_storage import StorageError

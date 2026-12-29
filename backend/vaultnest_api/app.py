@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from contextlib import closing
 from typing import Any
 
@@ -125,14 +126,18 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     app.state.auth_semaphore = auth_semaphore
 
     async def _run_auth_bounded(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """Run blocking Argon2id work under auth_semaphore without early cancel release.
+        """Run blocking Argon2id work under auth_semaphore with exactly-once release.
 
-        asyncio.to_thread() cannot stop a running worker thread when a request is
-        cancelled. Releasing inside the worker's `finally` guarantees capacity is
-        only freed once the underlying Argon2id call actually exits.
+        Handles all cancellation points without leaking or double-releasing:
+        - Cancelled while waiting on acquire(): never acquired, no worker queued.
+        - Cancelled while queued (before worker starts): releases immediately and
+          marks cancelled_before_start so the worker skips Argon2id when dequeued.
+        - Cancelled while running: keeps slot held until the worker's finally runs.
         """
         await auth_semaphore.acquire()
         loop = asyncio.get_running_loop()
+        state_lock = threading.Lock()
+        state = "queued"  # "queued" -> "started" | "cancelled_before_start"
         released = False
 
         def _release_once() -> None:
@@ -141,7 +146,18 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
                 released = True
                 auth_semaphore.release()
 
+        def _consume_exception(done_fut: asyncio.Future[Any]) -> None:
+            # Prevents "Future exception was never retrieved" if a cancelled caller
+            # detached before a running worker raised.
+            if not done_fut.cancelled():
+                done_fut.exception()
+
         def _worker() -> Any:
+            nonlocal state
+            with state_lock:
+                if state == "cancelled_before_start":
+                    return None
+                state = "started"
             try:
                 return fn(*args, **kwargs)
             finally:
@@ -152,12 +168,25 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
                     pass
 
         try:
-            return await asyncio.to_thread(_worker)
+            fut = loop.run_in_executor(None, _worker)
+        except BaseException:
+            _release_once()
+            raise
+
+        fut.add_done_callback(_consume_exception)
+        try:
+            return await asyncio.shield(fut)
         except asyncio.CancelledError:
-            # Worker may still be running; its finally block releases the slot.
+            release_now = False
+            with state_lock:
+                if state == "queued":
+                    state = "cancelled_before_start"
+                    release_now = True
+            if release_now:
+                _release_once()
             raise
         except BaseException:
-            # Idempotent: frees capacity if scheduling failed or after worker error.
+            # Idempotent: handles worker exceptions cleanly before/with callback.
             _release_once()
             raise
 
