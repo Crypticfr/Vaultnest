@@ -32,11 +32,20 @@ All directories are created with mode `0o700`. Active temporary files are create
 
 ---
 
-## 2. Server Record Format (`vaultnest.db` → `files` table)
+## 2. Server Record Format (`vaultnest.db`)
+
+`PRAGMA foreign_keys = ON;` is enabled on every connection alongside `PRAGMA journal_mode=WAL;` and `PRAGMA synchronous=FULL;`.
+
+Tables in `vaultnest_storage/schema.sql`:
+- `users`: stores `user_id` (client's 32-hex `accountId`), lowercase ASCII `username`, salted Argon2id `auth_verifier` of client `authKey` (never raw `authKey` or password), public `kdf_*` params, opaque wrapped master keys, `quota_bytes`, and `index_version` (for a future encrypted, versioned file index).
+- `sessions`: stores only `token_hash` (`SHA-256` of random 256-bit cookie token), `user_id` (`ON DELETE CASCADE`), `created_at`, and `expires_at`.
+- `server_meta`: stores the persisted random secret used to generate deterministic fake login KDF params for unknown usernames.
+- `files`:
 
 ```sql
 CREATE TABLE IF NOT EXISTS files (
     file_id     TEXT PRIMARY KEY CHECK (length(file_id) = 32 AND file_id NOT GLOB '*[^0-9a-f]*'),
+    owner_id    TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
     stored_size INTEGER NOT NULL CHECK (stored_size > 0),
     sha256      TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
     meta_size   INTEGER NOT NULL CHECK (meta_size > 0),
@@ -44,6 +53,8 @@ CREATE TABLE IF NOT EXISTS files (
     uploaded_at TEXT NOT NULL
 ) STRICT;
 ```
+
+All `files` operations accept `owner_id` for strict per-user isolation and quota enforcement inside `file_id_lock`. When `owner_id` is set, accessing another user's file or deleting unowned incomplete leftovers raises `FILE_NOT_FOUND` (no cross-user leakage).
 
 Database settings in `vaultnest_storage/db.py`:
 - File permissions: `0o600` (pre-created with `O_CREAT | O_RDWR | O_NOFOLLOW` + `fchmod`, and sidecar `-wal`/`-shm` files chmodded to `0o600`).

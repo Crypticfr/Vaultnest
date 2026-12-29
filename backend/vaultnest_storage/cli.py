@@ -59,6 +59,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_parser.add_argument("enc_file", metavar="enc-file", help="Path to the .enc file.")
     add_parser.add_argument("meta_file", metavar="meta-file", help="Path to the .meta.json file.")
+    add_parser.add_argument(
+        "--owner",
+        required=True,
+        metavar="user-id",
+        help="Owner account ID (32-char lowercase hex).",
+    )
     _add_storage_dir_arg(add_parser)
 
     list_parser = subparsers.add_parser(
@@ -93,7 +99,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "add":
-            record = add_file(args.enc_file, args.meta_file, storage_dir=args.storage_dir)
+            record = add_file(
+                args.enc_file,
+                args.meta_file,
+                storage_dir=args.storage_dir,
+                owner_id=args.owner,
+            )
             print(f"Stored file ID: {record.file_id}")
             print(f"Stored size:    {record.stored_size} bytes")
             print(f"SHA-256 (.enc): {record.sha256}")

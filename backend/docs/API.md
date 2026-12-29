@@ -9,10 +9,11 @@ Minimal FastAPI layer over `vaultnest_storage` for storing, listing, verifying, 
 ## 1. Requirements & Setup
 
 - **Python:** `3.11+`
-- **Dependencies:** pinned in [requirements.txt](../requirements.txt) (releases at least two weeks old as of 2026-12-25):
+- **Dependencies:** pinned in [requirements.txt](../requirements.txt) (releases at least two weeks old as of 2026-12-29):
   - `fastapi==0.168.0`
   - `uvicorn==0.56.0`
   - `python-multipart==0.0.34`
+  - `argon2-cffi==25.1.0`
   - `httpx==0.29.0` (used by `fastapi.testclient.TestClient` in tests)
 
 From `backend/`:
@@ -33,6 +34,10 @@ All settings are read from environment variables at startup:
 | `VAULTNEST_STORAGE_DIR` | `storage` | Storage root directory (contains `files/`, `.locks/`, and `vaultnest.db`). |
 | `VAULTNEST_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Maximum allowed `.enc` upload size. Enforced before writing the full body to disk. |
 | `VAULTNEST_PORT` | `8000` | TCP port (`1`–`65535`). |
+| `VAULTNEST_ALLOW_SIGNUP` | `false` | Enables `POST /auth/register` when `true`. Keep `false` on personal servers when not adding users. |
+| `VAULTNEST_SECURE_COOKIE` | `false` | Sets `Secure` on the session cookie. **Set `true` behind Caddy/HTTPS.** |
+| `VAULTNEST_SESSION_TTL_SECONDS` | `604800` (7 days) | Session cookie and DB record lifetime. |
+| `VAULTNEST_DEFAULT_QUOTA_BYTES` | `10737418240` (10 GiB) | Default per-user storage quota (`.enc` + `.meta.json`). |
 
 ## 3. Running the Server
 
@@ -70,7 +75,21 @@ The server binds only to `127.0.0.1` and does **not** install custom signal hand
 
 ---
 
-## 5. Endpoints & `curl` Examples
+## 5. Authentication Endpoints
+
+The server never receives passwords, `wrapKey`, or `masterKey`. Client `authKey` (32 bytes, base64) is hashed with salted Argon2id (`argon2-cffi`) before storing; session tokens are 256-bit CSPRNG strings with only `SHA-256(token)` stored in SQLite.
+
+| Endpoint | Auth? | Description |
+| --- | --- | --- |
+| `POST /auth/register` | No (gated by `VAULTNEST_ALLOW_SIGNUP`) | Registers `{username, accountId, kdf, authKey, passwordWrappedMasterKey, recoveryWrappedMasterKey}`, sets `vn_session` cookie (`HttpOnly; SameSite=Strict`). Returns `403 SIGNUP_DISABLED` when closed, `409 ACCOUNT_EXISTS` on duplicates. |
+| `POST /auth/login/params` | No (rate-limited) | Takes `{username}`, returns `{accountId, kdf}`. Unknown usernames receive deterministic fake params (HMAC using persisted `server_meta` secret). |
+| `POST /auth/login` | No (rate-limited) | Takes `{username, authKey}`, verifies via Argon2id (with dummy verify on unknown user), sets `vn_session` cookie, returns wrapped master keys + quota + `indexVersion`. |
+| `POST /auth/logout` | Optional | Deletes session row from SQLite and clears `vn_session` cookie. |
+| `GET /auth/me` | Required | Returns `{accountId, username, quotaBytes, usedBytes, indexVersion}`. |
+
+Every `/files` endpoint below requires a valid `vn_session` cookie and scopes queries strictly to `owner_id`. Requesting or deleting another user's `fileId` (or an unowned leftover) returns `404 Not Found`.
+
+## 6. File Endpoints & `curl` Examples
 
 ### `POST /files` — Upload `.enc` and `.meta.json`
 
@@ -174,13 +193,17 @@ Response (`200 OK`):
 | `FILE_NOT_FOUND` | `404 Not Found` |
 | `DUPLICATE_FILE`, `INCOMPLETE_ENTRY`, `FILE_EXISTS` | `409 Conflict` |
 | `FILE_TOO_LARGE` | `413 Payload Too Large` |
+| `QUOTA_EXCEEDED` | `507 Insufficient Storage` |
 | `CORRUPT_RECORD`, `CORRUPTED_METADATA`, `CORRUPTED_FILE`, `HARDLINK_UNSUPPORTED`, `WRITE_FAILED`, `IO_ERROR` | `500 Internal Server Error` |
 
 API-level errors:
 
-- `INVALID_HOST`, `INVALID_SCHEME`, `INVALID_REQUEST`, `INVALID_MULTIPART` → `400`
-- `CROSS_ORIGIN_FORBIDDEN` → `403`
+- `INVALID_HOST`, `INVALID_SCHEME`, `INVALID_REQUEST`, `INVALID_MULTIPART`, `INVALID_USERNAME`, `INVALID_AUTH_PAYLOAD`, `INVALID_KDF_PARAMS`, `INVALID_JSON` → `400`
+- `AUTH_REQUIRED`, `INVALID_CREDENTIALS` → `401`
+- `CROSS_ORIGIN_FORBIDDEN`, `SIGNUP_DISABLED` → `403`
+- `ACCOUNT_EXISTS` → `409`
 - `PAYLOAD_TOO_LARGE` → `413`
+- `RATE_LIMITED` → `429`
 - `INTERNAL_ERROR` → `500`
 
 ---

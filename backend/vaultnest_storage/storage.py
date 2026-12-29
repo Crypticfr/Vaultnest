@@ -229,6 +229,8 @@ def commit_staged_enc(
     enc_sha256: str,
     meta_bytes: bytes,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str,
 ) -> ServerRecord:
     """Atomically commit an already-synced temp .enc file (in files/) with meta_bytes.
 
@@ -236,6 +238,7 @@ def commit_staged_enc(
     uploads are written to disk only once. Commit order is
     .enc -> .meta.json -> SQLite row, with BaseException rollback.
     """
+    valid_owner = validate_file_id(owner_id)
     paths = get_storage_paths(storage_dir)
     file_id = validate_client_metadata(meta_bytes)
     meta_size = len(meta_bytes)
@@ -248,12 +251,23 @@ def commit_staged_enc(
     enc_handed_off = False
     db_inserted = False
     try:
-        # Hold the per-file-ID bucket lock across duplicate re-check, publish,
-        # DB insert, and any rollback so a concurrent delete cannot interleave.
+        # Hold the per-file-ID bucket lock across duplicate re-check, quota check,
+        # publish, DB insert, and any rollback so a concurrent delete cannot interleave.
         with file_id_lock(paths, file_id):
             with closing(db.connect(paths.root_dir)) as conn:
                 try:
                     _raise_existing_entry_error(paths, file_id, conn=conn)
+
+                    owner_row = db.find_user_by_id(conn, valid_owner)
+                    if owner_row is None:
+                        raise StorageError("FILE_NOT_FOUND", "Owner account not found.")
+
+                    used_bytes = db.get_user_used_bytes(conn, valid_owner)
+                    if used_bytes + stored_size + meta_size > int(owner_row["quota_bytes"]):
+                        raise StorageError(
+                            "QUOTA_EXCEEDED",
+                            "Upload would exceed account storage quota.",
+                        )
 
                     try:
                         publish_new_file_no_overwrite(tmp_enc_path, dest_enc, sync_dir=True)
@@ -288,6 +302,7 @@ def commit_staged_enc(
                         db.insert_file(
                             conn,
                             record.file_id,
+                            valid_owner,
                             record.stored_size,
                             record.sha256,
                             record.meta_size,
@@ -312,7 +327,7 @@ def commit_staged_enc(
                     # file rollback (reverse commit order: DB row -> meta -> enc).
                     if db_inserted:
                         try:
-                            db.delete_file(conn, file_id)
+                            db.delete_file(conn, file_id, owner_id=valid_owner)
                         except sqlite3.Error:
                             pass
                     if not enc_handed_off:
@@ -331,6 +346,8 @@ def add_file_stream(
     enc_stream: BinaryIO,
     meta_bytes: bytes,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str,
 ) -> ServerRecord:
     """Store an encrypted .enc binary stream and verbatim .meta.json bytes.
 
@@ -338,6 +355,7 @@ def add_file_stream(
     and validating the 25-byte container header. Avoids writing an extra temp
     copy when the caller already holds an open binary file object.
     """
+    valid_owner = validate_file_id(owner_id)
     paths = get_storage_paths(storage_dir)
     file_id = validate_client_metadata(meta_bytes)
 
@@ -383,6 +401,7 @@ def add_file_stream(
             enc_sha256,
             meta_bytes,
             storage_dir=storage_dir,
+            owner_id=valid_owner,
         )
     except BaseException:
         if not handed_off and tmp_enc_path is not None:
@@ -394,10 +413,12 @@ def add_file(
     enc_source: str | Path,
     meta_source: str | Path,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str,
 ) -> ServerRecord:
     """Store an encrypted .enc blob and verbatim .meta.json under the client's fileId.
 
-    Commit order is .enc -> .meta.json -> .server.json so an interrupted or
+    Commit order is .enc -> .meta.json -> SQLite row so an interrupted or
     failed add never appears in list_files(). On failure, temporary files and
     any files already published by this call are rolled back.
     """
@@ -407,7 +428,9 @@ def add_file(
     # Read client metadata with a strict 64 KiB cap before parsing JSON.
     meta_bytes = read_regular_file_bounded(meta_src, MAX_META_BYTES, "metadata file")
     with open_regular_file_readonly(enc_src, "encrypted file") as src_handle:
-        return add_file_stream(src_handle, meta_bytes, storage_dir=storage_dir)
+        return add_file_stream(
+            src_handle, meta_bytes, storage_dir=storage_dir, owner_id=owner_id
+        )
 
 
 def _db_path(paths: StoragePaths) -> Path:
@@ -465,12 +488,15 @@ def _row_to_server_record(
 
 def scan_files(
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str | None = None,
 ) -> tuple[list[ServerRecord], list[RecordError]]:
     """Query SQLite returning (valid_records, errors) without letting one bad row abort.
 
     If vaultnest.db does not exist yet, returns ([], []) without creating it.
     Uncommitted leftover files in files/ without a DB row never appear here.
     """
+    valid_owner = validate_file_id(owner_id) if owner_id is not None else None
     paths = get_storage_paths(storage_dir)
     if not _db_path(paths).exists():
         return [], []
@@ -479,7 +505,7 @@ def scan_files(
     errors: list[RecordError] = []
     try:
         with closing(db.connect(paths.root_dir)) as conn:
-            rows = db.list_files(conn)
+            rows = db.list_files(conn, owner_id=valid_owner)
     except sqlite3.DatabaseError as exc:
         raise StorageError("CORRUPT_RECORD", f"Cannot read metadata database: {exc}") from exc
 
@@ -495,26 +521,33 @@ def scan_files(
     return records, errors
 
 
-def list_files(storage_dir: str | Path = DEFAULT_STORAGE_DIR) -> list[ServerRecord]:
+def list_files(
+    storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str | None = None,
+) -> list[ServerRecord]:
     """Return all valid committed server records sorted by upload time then file ID.
 
     Invalid rows in SQLite are skipped so one bad row cannot break the listing.
     Call scan_files() to also inspect skipped rows.
     """
-    records, _ = scan_files(storage_dir)
+    records, _ = scan_files(storage_dir, owner_id=owner_id)
     return records
 
 
 def load_record_and_paths(
     file_id: str,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str | None = None,
 ) -> tuple[ServerRecord, Path, Path]:
     """Validate file_id, load its SQLite record, and return (record, enc_path, meta_path).
 
-    Distinguishes missing entries from incomplete entries (leftover files without
-    a DB row) and corrupted database records.
+    When owner_id is set, files owned by another user and unowned leftovers both
+    raise FILE_NOT_FOUND so callers cannot probe whether another user's ID exists.
     """
     valid_id = validate_file_id(file_id)
+    valid_owner = validate_file_id(owner_id) if owner_id is not None else None
     paths = get_storage_paths(storage_dir)
 
     stored_meta = _meta_path(paths, valid_id)
@@ -524,7 +557,7 @@ def load_record_and_paths(
     if _db_path(paths).exists():
         try:
             with closing(db.connect(paths.root_dir)) as conn:
-                row = db.find_file(conn, valid_id)
+                row = db.find_file(conn, valid_id, owner_id=valid_owner)
         except sqlite3.DatabaseError as exc:
             raise StorageError(
                 "CORRUPT_RECORD",
@@ -532,7 +565,7 @@ def load_record_and_paths(
             ) from exc
 
     if row is None:
-        if stored_enc.exists() or stored_meta.exists():
+        if valid_owner is None and (stored_enc.exists() or stored_meta.exists()):
             raise StorageError(
                 "INCOMPLETE_ENTRY",
                 f"Incomplete entry for file ID {valid_id}: leftover files exist "
@@ -578,9 +611,13 @@ def _read_verified_metadata_bytes(record: ServerRecord, stored_meta: Path) -> by
 def read_verified_metadata(
     file_id: str,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str | None = None,
 ) -> tuple[ServerRecord, bytes]:
     """Load the server record and return verified verbatim .meta.json bytes."""
-    record, _, stored_meta = load_record_and_paths(file_id, storage_dir)
+    record, _, stored_meta = load_record_and_paths(
+        file_id, storage_dir, owner_id=owner_id
+    )
     return record, _read_verified_metadata_bytes(record, stored_meta)
 
 
@@ -667,6 +704,8 @@ def get_file(
     file_id: str,
     out_dir: str | Path,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str | None = None,
 ) -> GetResult:
     """Retrieve and verify <fileId>.enc and <fileId>.meta.json into out_dir.
 
@@ -674,7 +713,9 @@ def get_file(
     publishing either file. Never overwrites existing output files and leaves
     no partial output on any error.
     """
-    record, stored_enc, stored_meta = load_record_and_paths(file_id, storage_dir)
+    record, stored_enc, stored_meta = load_record_and_paths(
+        file_id, storage_dir, owner_id=owner_id
+    )
     valid_id = record.file_id
 
     target_dir = Path(out_dir)
@@ -784,14 +825,17 @@ def get_file(
 def delete_file(
     file_id: str,
     storage_dir: str | Path = DEFAULT_STORAGE_DIR,
+    *,
+    owner_id: str | None = None,
 ) -> DeleteResult:
-    """Remove stored files for file_id, including leftover incomplete entries.
+    """Remove stored files for file_id, including leftover incomplete entries (admin mode).
 
-    Deletes in reverse commit order (SQLite row -> .meta.json -> .enc) so a
-    file disappears from list_files() immediately even if interrupted midway,
-    and fsyncs files/ when files are removed.
+    When owner_id is provided, only files owned by owner_id may be deleted;
+    other users' files and unowned leftovers raise FILE_NOT_FOUND.
+    Deletes in reverse commit order (SQLite row -> .meta.json -> .enc).
     """
     valid_id = validate_file_id(file_id)
+    valid_owner = validate_file_id(owner_id) if owner_id is not None else None
     paths = get_storage_paths(storage_dir)
 
     meta_file = _meta_path(paths, valid_id)
@@ -813,12 +857,20 @@ def delete_file(
         if _db_path(paths).exists():
             try:
                 with closing(db.connect(paths.root_dir)) as conn:
-                    removed_record = db.delete_file(conn, valid_id)
+                    removed_record = db.delete_file(conn, valid_id, owner_id=valid_owner)
             except sqlite3.DatabaseError as exc:
                 raise StorageError(
                     "CORRUPT_RECORD",
                     f"Cannot delete record from metadata database: {exc}",
                 ) from exc
+
+        # In user-scoped mode, never unlink disk files unless that user owned the DB row.
+        if valid_owner is not None and not removed_record:
+            raise StorageError(
+                "FILE_NOT_FOUND",
+                f"No stored file found for file ID {valid_id}.",
+            )
+
         removed_meta = unlink_if_exists(meta_file, sync_dir=False)
         removed_enc = unlink_if_exists(enc_file, sync_dir=False)
         if removed_meta or removed_enc:

@@ -97,6 +97,40 @@ def make_meta_bytes(
     return raw
 
 
+def create_test_owner(
+    storage_dir: Path,
+    owner_id: str | None = None,
+    username: str = "alice",
+    quota_bytes: int = 100 * 1024 * 1024,
+) -> str:
+    """Ensure a test user row exists in vaultnest.db and return its user_id."""
+    uid = owner_id or secrets.token_hex(16)
+    wrapped = json.dumps(
+        {
+            "nonce": base64.b64encode(b"n" * 24).decode("ascii"),
+            "ciphertext": base64.b64encode(b"c" * 48).decode("ascii"),
+        }
+    )
+    with closing(db.connect(storage_dir)) as conn:
+        if db.find_user_by_id(conn, uid) is None:
+            db.create_user(
+                conn,
+                user_id=uid,
+                username=username,
+                auth_verifier="$argon2id$v=19$m=65536,t=3,p=4$fake$fake",
+                kdf_algorithm="argon2id13",
+                kdf_opslimit=2,
+                kdf_memlimit=67108864,
+                kdf_salt=base64.b64encode(b"s" * 16).decode("ascii"),
+                pw_wrapped_master_key=wrapped,
+                rec_wrapped_master_key=wrapped,
+                quota_bytes=quota_bytes,
+                created_at="2026-12-25T10:00:00Z",
+                updated_at="2026-12-25T10:00:00Z",
+            )
+    return uid
+
+
 class VaultNestStorageTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -106,6 +140,7 @@ class VaultNestStorageTests(unittest.TestCase):
         self.out_dir = self.root / "out"
         self.client_dir.mkdir()
         self.out_dir.mkdir()
+        self.owner_id = create_test_owner(self.storage_dir, "0123456789abcdef0123456789abcdef")
 
     def tearDown(self) -> None:
         cleanup_active_temp_files()
@@ -142,7 +177,7 @@ class VaultNestStorageTests(unittest.TestCase):
         fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair(
             preserve_unusual_format=True
         )
-        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         self.assertEqual(rec.file_id, fid)
         self.assertEqual(rec.stored_size, len(enc_bytes))
@@ -166,6 +201,7 @@ class VaultNestStorageTests(unittest.TestCase):
             dict(row),
             {
                 "file_id": rec.file_id,
+                "owner_id": self.owner_id,
                 "stored_size": rec.stored_size,
                 "sha256": rec.sha256,
                 "meta_size": rec.meta_size,
@@ -192,7 +228,7 @@ class VaultNestStorageTests(unittest.TestCase):
         fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair(
             fid, enc_bytes=enc_bytes
         )
-        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(rec.stored_size, 70)
 
         result = get_file(fid, self.out_dir, storage_dir=self.storage_dir)
@@ -227,7 +263,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
         expected_sha = hasher.hexdigest()
 
-        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(rec.stored_size, total_size)
         self.assertEqual(rec.sha256, expected_sha)
 
@@ -249,12 +285,12 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_duplicate_add_refuses_overwrite(self) -> None:
         fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair()
-        original = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        original = add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         alt_enc = self.client_dir / "alt.enc"
         alt_enc.write_bytes(make_enc_container(fid, payload=b"different-bytes"))
         with self.assertRaises(StorageError) as ctx:
-            add_file(alt_enc, meta_src, storage_dir=self.storage_dir)
+            add_file(alt_enc, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "DUPLICATE_FILE")
 
         # Original stored bytes and record must remain intact.
@@ -265,7 +301,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_get_refuses_to_overwrite_existing_enc_or_meta(self) -> None:
         fid, enc_src, meta_src, _, _ = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         existing_enc = self.out_dir / f"{fid}.enc"
         existing_enc.write_bytes(b"preexisting-enc")
@@ -319,7 +355,7 @@ class VaultNestStorageTests(unittest.TestCase):
             fid, enc_bytes=make_enc_container(other_fid)
         )
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "FILE_ID_MISMATCH")
 
         # Wrong chunkSize in .meta.json
@@ -327,7 +363,7 @@ class VaultNestStorageTests(unittest.TestCase):
             fid, meta_bytes=make_meta_bytes(fid, chunk_size=1024 * 1024)
         )
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_CHUNK_SIZE")
 
         # Wrong chunkSize in .enc header
@@ -335,7 +371,7 @@ class VaultNestStorageTests(unittest.TestCase):
             fid, enc_bytes=make_enc_container(fid, chunk_size=8 * 1024 * 1024)
         )
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_CHUNK_SIZE")
 
         # Boolean True must not pass integer version == 1 check
@@ -343,7 +379,7 @@ class VaultNestStorageTests(unittest.TestCase):
             fid, meta_bytes=make_meta_bytes(fid, version=True)
         )
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_METADATA")
 
         # Bad magic bytes in .enc
@@ -351,19 +387,19 @@ class VaultNestStorageTests(unittest.TestCase):
             fid, enc_bytes=make_enc_container(fid, magic=b"NOPE")
         )
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_HEADER")
 
         # Truncated .enc header
         _, enc_src, meta_src, _, _ = self._write_pair(fid, enc_bytes=b"VNST\x01")
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_HEADER")
 
         # Invalid JSON in .meta.json
         _, enc_src, meta_src, _, _ = self._write_pair(fid, meta_bytes=b"{not-json")
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_JSON")
 
         # Nothing should have been stored or listed
@@ -374,7 +410,7 @@ class VaultNestStorageTests(unittest.TestCase):
         sym_enc = self.client_dir / "link.enc"
         sym_enc.symlink_to(enc_src)
         with self.assertRaises(StorageError) as ctx:
-            add_file(sym_enc, meta_src, storage_dir=self.storage_dir)
+            add_file(sym_enc, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "INVALID_FILE")
 
     # --- Point 1: Incomplete entries (leftover files without server record) ---
@@ -387,6 +423,7 @@ class VaultNestStorageTests(unittest.TestCase):
                 paths = get_storage_paths(local_storage)
                 paths.files_dir.mkdir(parents=True)
                 paths.records_dir.mkdir(parents=True)
+                local_owner = create_test_owner(local_storage, self.owner_id)
 
                 fid, enc_src, meta_src, enc_bytes, meta_bytes = self._write_pair()
                 if case in ("enc_only", "both"):
@@ -399,7 +436,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
                 # add must report INCOMPLETE_ENTRY and must NOT overwrite leftovers.
                 with self.assertRaises(StorageError) as ctx:
-                    add_file(enc_src, meta_src, storage_dir=local_storage)
+                    add_file(enc_src, meta_src, storage_dir=local_storage, owner_id=local_owner)
                 self.assertEqual(ctx.exception.code, "INCOMPLETE_ENTRY")
                 self.assertIn("delete", ctx.exception.message.lower())
                 if case in ("enc_only", "both"):
@@ -422,7 +459,7 @@ class VaultNestStorageTests(unittest.TestCase):
                 self._assert_dir_empty(paths.files_dir)
 
                 # After cleanup, re-adding must succeed cleanly.
-                rec = add_file(enc_src, meta_src, storage_dir=local_storage)
+                rec = add_file(enc_src, meta_src, storage_dir=local_storage, owner_id=local_owner)
                 self.assertEqual(rec.file_id, fid)
                 self.assertEqual(rec.stored_size, len(enc_bytes))
                 self.assertEqual(rec.meta_size, len(meta_bytes))
@@ -431,7 +468,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_enc_corruption_and_truncation_fail_without_partial_output(self) -> None:
         fid, enc_src, meta_src, enc_bytes, _ = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         stored_enc = get_storage_paths(self.storage_dir).files_dir / f"{fid}.enc"
 
         # Flip one byte in stored .enc
@@ -459,7 +496,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_meta_corruption_detected_by_sha256_without_partial_output(self) -> None:
         fid, enc_src, meta_src, _, meta_bytes = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         stored_meta = get_storage_paths(self.storage_dir).files_dir / f"{fid}.meta.json"
 
         # Same length valid-JSON change (replace trailing newline with space) — caught by SHA-256!
@@ -488,7 +525,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_corrupt_server_record_rejected(self) -> None:
         fid, enc_src, meta_src, _, _ = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         paths = get_storage_paths(self.storage_dir)
         for suffix in ("", "-wal", "-shm"):
             p = paths.root_dir / f"vaultnest.db{suffix}"
@@ -510,10 +547,12 @@ class VaultNestStorageTests(unittest.TestCase):
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         db_path = self.storage_dir / "vaultnest.db"
         with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("DROP TABLE IF EXISTS files")
             conn.execute(
                 """
                 CREATE TABLE files (
                     file_id TEXT PRIMARY KEY,
+                    owner_id TEXT,
                     stored_size INTEGER,
                     sha256 TEXT,
                     meta_size INTEGER,
@@ -525,18 +564,18 @@ class VaultNestStorageTests(unittest.TestCase):
             conn.commit()
 
         valid_fid, enc_src, meta_src, _, _ = self._write_pair()
-        valid_rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        valid_rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         bad_name = "junk-id"
         corrupt_fid = secrets.token_hex(16)
         with closing(sqlite3.connect(db_path)) as conn:
             conn.execute(
-                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
-                (bad_name, 100, "a" * 64, 50, "b" * 64, "2026-12-25T10:00:00Z"),
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (bad_name, self.owner_id, 100, "a" * 64, 50, "b" * 64, "2026-12-25T10:00:00Z"),
             )
             conn.execute(
-                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
-                (corrupt_fid, 100, "not-a-hash", 50, "b" * 64, "2026-12-25T11:00:00Z"),
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (corrupt_fid, self.owner_id, 100, "not-a-hash", 50, "b" * 64, "2026-12-25T11:00:00Z"),
             )
             conn.commit()
 
@@ -569,7 +608,7 @@ class VaultNestStorageTests(unittest.TestCase):
         exact_meta = make_meta_bytes(fid, extra_padding=exact_pad)
         self.assertEqual(len(exact_meta), MAX_META_BYTES)
         fid, enc_src, meta_src, _, _ = self._write_pair(fid, meta_bytes=exact_meta)
-        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        rec = add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(rec.meta_size, MAX_META_BYTES)
         res = get_file(fid, self.out_dir, storage_dir=self.storage_dir)
         self.assertEqual(res.meta_path.read_bytes(), exact_meta)
@@ -580,7 +619,7 @@ class VaultNestStorageTests(unittest.TestCase):
         self.assertEqual(len(oversized_meta), MAX_META_BYTES + 1)
         _, enc2, meta2, _, _ = self._write_pair(fid2, meta_bytes=oversized_meta)
         with self.assertRaises(StorageError) as ctx:
-            add_file(enc2, meta2, storage_dir=self.storage_dir)
+            add_file(enc2, meta2, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, "FILE_TOO_LARGE")
 
         # Stored .meta.json inflated past 64 KiB must be rejected on get.
@@ -601,7 +640,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
         with mock.patch.object(storage, "fsync_dir", wraps=atomic.fsync_dir) as spy_storage, \
              mock.patch.object(atomic, "fsync_dir", wraps=atomic.fsync_dir) as spy_atomic:
-            add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+            add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
             synced_add = [c.args[0] for c in spy_atomic.call_args_list]
             self.assertIn(paths.files_dir, synced_add)
 
@@ -625,7 +664,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
         with mock.patch.object(storage, "copy_and_hash_stream", side_effect=boom):
             with self.assertRaises(OSError):
-                add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+                add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         paths = get_storage_paths(self.storage_dir)
         self._assert_dir_empty(paths.files_dir)
@@ -640,7 +679,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
         with mock.patch.object(db, "insert_file", side_effect=fail_on_insert):
             with self.assertRaises(OSError):
-                add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+                add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         paths = get_storage_paths(self.storage_dir)
         self._assert_dir_empty(paths.files_dir)
@@ -649,7 +688,7 @@ class VaultNestStorageTests(unittest.TestCase):
 
     def test_interrupted_get_rolls_back_enc_on_meta_publish_failure(self) -> None:
         fid, enc_src, meta_src, _, _ = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         real_publish = atomic.publish_new_file_no_overwrite
 
         def fail_on_meta(tmp_path: Path, dest_path: Path, *, sync_dir: bool = True) -> None:
@@ -674,14 +713,14 @@ class VaultNestStorageTests(unittest.TestCase):
 
         with mock.patch.object(storage, "write_new_bytes_atomic", side_effect=interrupt_add_meta):
             with self.assertRaises(SystemExit) as ctx:
-                add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+                add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         self.assertEqual(ctx.exception.code, 130)
         self._assert_dir_empty(paths.files_dir)
         self._assert_dir_empty(paths.records_dir)
         self.assertEqual(list_files(storage_dir=self.storage_dir), [])
 
         # Re-add cleanly and verify get_file also rolls back on SystemExit after .enc publish.
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         real_publish = atomic.publish_new_file_no_overwrite
 
         def interrupt_get_meta(tmp_path: Path, dest_path: Path, *, sync_dir: bool = True) -> None:
@@ -756,7 +795,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         before_int = signal.getsignal(signal.SIGINT)
         before_term = signal.getsignal(signal.SIGTERM)
         fid, enc_src, meta_src, _, _ = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
         list_files(storage_dir=self.storage_dir)
         get_file(fid, self.out_dir, storage_dir=self.storage_dir)
         delete_file(fid, storage_dir=self.storage_dir)
@@ -767,7 +806,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
 
     def test_delete_removes_all_and_reports_missing(self) -> None:
         fid, enc_src, meta_src, _, _ = self._write_pair()
-        add_file(enc_src, meta_src, storage_dir=self.storage_dir)
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=self.owner_id)
 
         res = delete_file(fid, storage_dir=self.storage_dir)
         self.assertEqual(res.file_id, fid)
@@ -801,7 +840,15 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                 check=False,
             )
 
-        proc = run_cli("add", str(enc_src), str(meta_src), "--storage-dir", str(self.storage_dir))
+        proc = run_cli(
+            "add",
+            str(enc_src),
+            str(meta_src),
+            "--owner",
+            self.owner_id,
+            "--storage-dir",
+            str(self.storage_dir),
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(fid, proc.stdout)
 
@@ -819,7 +866,15 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         self.assertEqual((self.out_dir / f"{fid}.meta.json").read_bytes(), meta_bytes)
 
         # Duplicate add returns non-zero.
-        proc = run_cli("add", str(enc_src), str(meta_src), "--storage-dir", str(self.storage_dir))
+        proc = run_cli(
+            "add",
+            str(enc_src),
+            str(meta_src),
+            "--owner",
+            self.owner_id,
+            "--storage-dir",
+            str(self.storage_dir),
+        )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("DUPLICATE_FILE", proc.stderr)
 
@@ -841,7 +896,9 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         enc_bytes = make_enc_container(fid, payload=payload)
         meta_bytes = make_meta_bytes(fid, preserve_unusual_format=True)
 
-        rec = add_file_stream(io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir)
+        rec = add_file_stream(
+            io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir, owner_id=self.owner_id
+        )
         loaded_rec, enc_path, _ = load_record_and_paths(fid, storage_dir=self.storage_dir)
         self.assertEqual(loaded_rec, rec)
 
@@ -902,6 +959,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         def trigger_delete_before_insert(
             conn: sqlite3.Connection,
             file_id: str,
+            owner_id: str,
             stored_size: int,
             sha256: str,
             meta_size: int,
@@ -920,10 +978,14 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                 delete_thread.start()
                 # Give the deleter a moment to either race ahead (bug) or block on flock (fix).
                 delete_thread.join(timeout=0.15)
-            real_insert(conn, file_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at)
+            real_insert(
+                conn, file_id, owner_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at
+            )
 
         with mock.patch.object(db, "insert_file", side_effect=trigger_delete_before_insert):
-            add_file_stream(io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir)
+            add_file_stream(
+                io.BytesIO(enc_bytes), meta_bytes, storage_dir=self.storage_dir, owner_id=self.owner_id
+            )
 
         self.assertIsNotNone(delete_thread)
         assert delete_thread is not None
@@ -955,6 +1017,7 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         def trigger_proc_delete_before_insert(
             conn: sqlite3.Connection,
             file_id: str,
+            owner_id: str,
             stored_size: int,
             sha256: str,
             meta_size: int,
@@ -975,10 +1038,14 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
                     del_proc.wait(timeout=0.35)
                 except subprocess.TimeoutExpired:
                     pass
-            real_insert(conn, file_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at)
+            real_insert(
+                conn, file_id, owner_id, stored_size, sha256, meta_size, meta_sha256, uploaded_at
+            )
 
         with mock.patch.object(db, "insert_file", side_effect=trigger_proc_delete_before_insert):
-            add_file_stream(io.BytesIO(enc2), meta2, storage_dir=self.storage_dir)
+            add_file_stream(
+                io.BytesIO(enc2), meta2, storage_dir=self.storage_dir, owner_id=self.owner_id
+            )
 
         self.assertIsNotNone(del_proc)
         assert del_proc is not None
@@ -1015,6 +1082,39 @@ assert not tmp_path.exists(), "temp file was not cleaned up by signal handler"
         res = delete_file(orphan_id, storage_dir=legacy_dir)
         self.assertTrue(res.was_incomplete)
         self.assertFalse((paths.files_dir / f"{orphan_id}.enc").exists())
+
+    def test_owner_isolation_and_quota_enforcement(self) -> None:
+        small_owner = create_test_owner(
+            self.storage_dir, username="smalluser", quota_bytes=700
+        )
+        fid, enc_src, meta_src, _, _ = self._write_pair()
+        add_file(enc_src, meta_src, storage_dir=self.storage_dir, owner_id=small_owner)
+
+        # Second file pushes past 700-byte quota -> QUOTA_EXCEEDED, nothing left on disk.
+        fid2, enc2, meta2, _, _ = self._write_pair()
+        with self.assertRaises(StorageError) as ctx:
+            add_file(enc2, meta2, storage_dir=self.storage_dir, owner_id=small_owner)
+        self.assertEqual(ctx.exception.code, "QUOTA_EXCEEDED")
+        paths = get_storage_paths(self.storage_dir)
+        self.assertFalse((paths.files_dir / f"{fid2}.enc").exists())
+        self.assertFalse((paths.files_dir / f"{fid2}.meta.json").exists())
+
+        # Another owner cannot see, read, or delete small_owner's file.
+        self.assertEqual(list_files(storage_dir=self.storage_dir, owner_id=self.owner_id), [])
+        with self.assertRaises(StorageError) as ctx:
+            get_file(fid, self.out_dir, storage_dir=self.storage_dir, owner_id=self.owner_id)
+        self.assertEqual(ctx.exception.code, "FILE_NOT_FOUND")
+        with self.assertRaises(StorageError) as ctx:
+            delete_file(fid, storage_dir=self.storage_dir, owner_id=self.owner_id)
+        self.assertEqual(ctx.exception.code, "FILE_NOT_FOUND")
+
+        # User-scoped delete refuses to remove unowned incomplete leftovers.
+        orphan = secrets.token_hex(16)
+        (paths.files_dir / f"{orphan}.enc").write_bytes(b"orphan")
+        with self.assertRaises(StorageError) as ctx:
+            delete_file(orphan, storage_dir=self.storage_dir, owner_id=self.owner_id)
+        self.assertEqual(ctx.exception.code, "FILE_NOT_FOUND")
+        self.assertTrue((paths.files_dir / f"{orphan}.enc").exists())
 
 
 if __name__ == "__main__":

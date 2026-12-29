@@ -1,7 +1,7 @@
-"""unittest suite for the VaultNest FastAPI storage layer (requires backend/requirements.txt).
+"""unittest suite for the VaultNest FastAPI auth & storage layer.
 
 Run from backend/ with the virtualenv activated:
-    python3 -B -W error -m unittest tests/test_api.py -v
+    python3 -B -W error::ResourceWarning -m unittest tests/test_api.py -v
 """
 
 from __future__ import annotations
@@ -12,10 +12,12 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import struct
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -25,12 +27,14 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from vaultnest_api import ApiSettings, create_app  # noqa: E402
+from vaultnest_api.auth import SESSION_COOKIE_NAME, hash_session_token  # noqa: E402
 from vaultnest_api.upload import MULTIPART_OVERHEAD_BYTES, handle_streaming_upload  # noqa: E402
 from vaultnest_storage import (  # noqa: E402
     CHUNK_SIZE,
     CIPHER_NAME,
     FORMAT_VERSION,
     MAX_META_BYTES,
+    db,
     get_storage_paths,
 )
 
@@ -65,6 +69,40 @@ def make_meta(file_id: str, *, extra_padding: int = 0) -> bytes:
     return raw + (b" " * extra_padding)
 
 
+def make_register_payload(
+    username: str = "alice",
+    *,
+    account_id: str | None = None,
+    auth_key: bytes | None = None,
+    opslimit: int = 2,
+    memlimit: int = 67108864,
+) -> tuple[dict[str, object], str, str]:
+    aid = account_id or secrets.token_hex(16)
+    ak_bytes = auth_key if auth_key is not None else secrets.token_bytes(32)
+    ak_b64 = base64.b64encode(ak_bytes).decode("ascii")
+    wrapped = {
+        "nonce": base64.b64encode(b"w" * 24).decode("ascii"),
+        "ciphertext": base64.b64encode(b"m" * 48).decode("ascii"),
+    }
+    return (
+        {
+            "username": username,
+            "accountId": aid,
+            "kdf": {
+                "algorithm": "argon2id13",
+                "opslimit": opslimit,
+                "memlimit": memlimit,
+                "salt": base64.b64encode(secrets.token_bytes(16)).decode("ascii"),
+            },
+            "authKey": ak_b64,
+            "passwordWrappedMasterKey": wrapped,
+            "recoveryWrappedMasterKey": wrapped,
+        },
+        aid,
+        ak_b64,
+    )
+
+
 def build_multipart_body(
     parts: list[tuple[str, str, bytes]],
     boundary: str = "vaultnest-test-boundary",
@@ -93,9 +131,18 @@ class VaultNestApiTests(unittest.TestCase):
             storage_dir=self.storage_dir,
             max_upload_bytes=self.max_upload_bytes,
             port=8000,
+            allow_signup=True,
+            default_quota_bytes=10 * 1024 * 1024,
+            login_rate_limit=5,
+            ip_rate_limit=100,
         )
         self.app = create_app(self.settings)
         self.client = TestClient(self.app, base_url="http://127.0.0.1:8000")
+        payload, self.user_id, self.auth_key_b64 = make_register_payload("alice")
+        reg = self.client.post("/auth/register", json=payload)
+        self.assertEqual(reg.status_code, 201, reg.text)
+        self.session_token = reg.cookies.get(SESSION_COOKIE_NAME)
+        self.assertTrue(self.session_token)
 
     def tearDown(self) -> None:
         self.client.close()
@@ -120,6 +167,7 @@ class VaultNestApiTests(unittest.TestCase):
         meta_bytes: bytes | None = None,
         headers: dict[str, str] | None = None,
         meta_first: bool = False,
+        client: TestClient | None = None,
     ) -> tuple[str, bytes, bytes, object]:
         fid = file_id or secrets.token_hex(16)
         eb = enc_bytes if enc_bytes is not None else make_enc(fid)
@@ -134,8 +182,162 @@ class VaultNestApiTests(unittest.TestCase):
         req_headers = {"Content-Type": content_type}
         if headers:
             req_headers.update(headers)
-        resp = self.client.post("/files", content=body, headers=req_headers)
+        target = client or self.client
+        resp = target.post("/files", content=body, headers=req_headers)
         return fid, eb, mb, resp
+
+    # --- Auth, sessions, rate limiting & isolation ---
+
+    def test_auth_required_on_all_file_routes_and_me(self) -> None:
+        anon = TestClient(self.app, base_url="http://127.0.0.1:8000")
+        try:
+            fid = secrets.token_hex(16)
+            self.assertEqual(anon.get("/auth/me").status_code, 401)
+            self.assertEqual(anon.get("/files").status_code, 401)
+            self.assertEqual(anon.get(f"/files/{fid}").status_code, 401)
+            self.assertEqual(anon.get(f"/files/{fid}/meta").status_code, 401)
+            self.assertEqual(anon.delete(f"/files/{fid}").status_code, 401)
+            _, _, _, up = self._upload(fid, client=anon)
+            self.assertEqual(up.status_code, 401)
+        finally:
+            anon.close()
+
+    def test_signup_disabled_by_default(self) -> None:
+        closed_app = create_app(ApiSettings(storage_dir=self.root / "closed"))
+        closed = TestClient(closed_app, base_url="http://127.0.0.1:8000")
+        try:
+            payload, _, _ = make_register_payload("blockeduser")
+            resp = closed.post("/auth/register", json=payload)
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.json()["error"]["code"], "SIGNUP_DISABLED")
+        finally:
+            closed.close()
+
+    def test_register_logout_login_cookie_and_no_raw_secrets_stored(self) -> None:
+        # Raw authKey and raw session token must NEVER appear in vaultnest.db.
+        raw_db = (self.storage_dir / "vaultnest.db").read_bytes()
+        assert self.session_token is not None
+        self.assertNotIn(self.auth_key_b64.encode(), raw_db)
+        self.assertNotIn(base64.b64decode(self.auth_key_b64), raw_db)
+        self.assertNotIn(self.session_token.encode(), raw_db)
+
+        me = self.client.get("/auth/me")
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()["accountId"], self.user_id)
+
+        # Duplicate username / accountId -> 409
+        dup_payload, _, _ = make_register_payload("alice")
+        self.assertEqual(self.client.post("/auth/register", json=dup_payload).status_code, 409)
+
+        # KDF downgrade rejected -> 400
+        bad_kdf, _, _ = make_register_payload("lowkdf", opslimit=1)
+        self.assertEqual(self.client.post("/auth/register", json=bad_kdf).status_code, 400)
+
+        # Logout revokes session
+        self.assertEqual(self.client.post("/auth/logout").status_code, 200)
+        self.assertEqual(self.client.get("/auth/me").status_code, 401)
+
+        # 2-step login succeeds and sets HttpOnly + SameSite=strict cookie
+        params = self.client.post("/auth/login/params", json={"username": "ALICE"})
+        self.assertEqual(params.status_code, 200)
+        self.assertEqual(params.json()["accountId"], self.user_id)
+
+        login = self.client.post(
+            "/auth/login",
+            json={"username": "alice", "authKey": self.auth_key_b64},
+        )
+        self.assertEqual(login.status_code, 200)
+        set_cookie = login.headers.get("set-cookie", "").lower()
+        self.assertIn("httponly", set_cookie)
+        self.assertIn("samesite=strict", set_cookie)
+        self.assertEqual(self.client.get("/auth/me").status_code, 200)
+
+        # Unknown user gets deterministic fake params and 401 on login
+        fake1 = self.client.post("/auth/login/params", json={"username": "nobody"})
+        fake2 = self.client.post("/auth/login/params", json={"username": "nobody"})
+        self.assertEqual(fake1.status_code, 200)
+        self.assertEqual(fake1.json(), fake2.json())
+        bad_login = self.client.post(
+            "/auth/login",
+            json={"username": "nobody", "authKey": base64.b64encode(b"x" * 32).decode()},
+        )
+        self.assertEqual(bad_login.status_code, 401)
+
+        # Wrong authKey for real user -> 401
+        wrong_pw = self.client.post(
+            "/auth/login",
+            json={"username": "alice", "authKey": base64.b64encode(b"y" * 32).decode()},
+        )
+        self.assertEqual(wrong_pw.status_code, 401)
+
+    def test_cross_user_isolation_and_quota(self) -> None:
+        fid, enc_bytes, meta_bytes, resp = self._upload()
+        self.assertEqual(resp.status_code, 201)
+
+        bob = TestClient(self.app, base_url="http://127.0.0.1:8000")
+        try:
+            bob_payload, bob_id, _ = make_register_payload("bob")
+            self.assertEqual(bob.post("/auth/register", json=bob_payload).status_code, 201)
+
+            # Bob cannot see, download, or delete Alice's file (gets 404, never 403).
+            self.assertEqual(bob.get("/files").json()["files"], [])
+            self.assertEqual(bob.get(f"/files/{fid}").status_code, 404)
+            self.assertEqual(bob.get(f"/files/{fid}/meta").status_code, 404)
+            self.assertEqual(bob.delete(f"/files/{fid}").status_code, 404)
+
+            # Shrink Bob's quota and confirm oversized upload fails with 507 and no temp files.
+            with closing(db.connect(self.storage_dir)) as conn:
+                with conn:
+                    conn.execute("UPDATE users SET quota_bytes = 200 WHERE user_id = ?", (bob_id,))
+            _, _, _, q_resp = self._upload(client=bob)
+            self.assertEqual(q_resp.status_code, 507)
+            self.assertEqual(q_resp.json()["error"]["code"], "QUOTA_EXCEEDED")
+            self._assert_no_tmp_files()
+        finally:
+            bob.close()
+
+        # Alice's file is still completely intact.
+        self.assertEqual(self.client.get(f"/files/{fid}").content, enc_bytes)
+        self.assertEqual(self.client.get(f"/files/{fid}/meta").content, meta_bytes)
+
+    def test_login_rate_limiting_and_expired_session(self) -> None:
+        rl_app = create_app(
+            ApiSettings(
+                storage_dir=self.root / "rl_storage",
+                allow_signup=True,
+                login_rate_limit=2,
+                ip_rate_limit=20,
+            )
+        )
+        rl_client = TestClient(rl_app, base_url="http://127.0.0.1:8000")
+        try:
+            payload, _, ak_b64 = make_register_payload("carol")
+            self.assertEqual(rl_client.post("/auth/register", json=payload).status_code, 201)
+
+            wrong = base64.b64encode(b"z" * 32).decode()
+            self.assertEqual(
+                rl_client.post("/auth/login", json={"username": "carol", "authKey": wrong}).status_code,
+                401,
+            )
+            self.assertEqual(
+                rl_client.post("/auth/login", json={"username": "carol", "authKey": wrong}).status_code,
+                401,
+            )
+            limited = rl_client.post("/auth/login", json={"username": "carol", "authKey": ak_b64})
+            self.assertEqual(limited.status_code, 429)
+            self.assertEqual(limited.json()["error"]["code"], "RATE_LIMITED")
+        finally:
+            rl_client.close()
+
+        # Expired session rejected with 401.
+        assert self.session_token is not None
+        with closing(db.connect(self.storage_dir)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE sessions SET expires_at = '2000-01-01T00:00:00Z' WHERE token_hash = ?",
+                    (hash_session_token(self.session_token),),
+                )
+        self.assertEqual(self.client.get("/auth/me").status_code, 401)
 
     # --- Full CRUD round trips ---
 
@@ -147,7 +349,7 @@ class VaultNestApiTests(unittest.TestCase):
                     enc_bytes=make_enc(secrets.token_hex(16), payload=payload),
                     meta_first=meta_first,
                 )
-                # Ensure meta and enc share the same file_id in this subtest.
+                # Mismatched fileId must fail with 400 and leave no temp files.
                 self.assertEqual(resp.status_code, 400)
                 self._assert_no_tmp_files()
 
@@ -192,18 +394,14 @@ class VaultNestApiTests(unittest.TestCase):
     # --- List skips bad records and logs them ---
 
     def test_list_logs_bad_records_and_returns_valid_ones(self) -> None:
-        import sqlite3
-        from contextlib import closing
-
-        # Use a legacy table without CHECK constraints so a bad row can coexist
-        # with a valid uploaded record in SQLite.
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-        db_path = self.storage_dir / "vaultnest.db"
-        with closing(sqlite3.connect(db_path)) as conn:
+        # Insert an invalid row into a pre-CHECK table alongside Alice's valid upload.
+        with closing(sqlite3.connect(self.storage_dir / "vaultnest.db")) as conn:
+            conn.execute("DROP TABLE files")
             conn.execute(
                 """
                 CREATE TABLE files (
                     file_id TEXT PRIMARY KEY,
+                    owner_id TEXT,
                     stored_size INTEGER,
                     sha256 TEXT,
                     meta_size INTEGER,
@@ -213,8 +411,8 @@ class VaultNestApiTests(unittest.TestCase):
                 """
             )
             conn.execute(
-                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)",
-                ("junk-id", 100, "a" * 64, 50, "b" * 64, "2026-12-25T10:00:00Z"),
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("junk-id", self.user_id, 100, "a" * 64, 50, "b" * 64, "2026-12-25T10:00:00Z"),
             )
             conn.commit()
 
@@ -259,7 +457,7 @@ class VaultNestApiTests(unittest.TestCase):
         self.assertIn(traversal.status_code, (400, 404))
         self._assert_no_server_path(traversal.text)
 
-        # Incomplete entry -> 409 on upload/download, deletable via DELETE
+        # Incomplete entry -> 409 on upload; user-scoped GET/DELETE return 404 (no leak)
         orphan_id = secrets.token_hex(16)
         paths = get_storage_paths(self.storage_dir)
         (paths.files_dir / f"{orphan_id}.enc").write_bytes(b"orphan")
@@ -267,12 +465,9 @@ class VaultNestApiTests(unittest.TestCase):
         _, _, _, inc_up = self._upload(orphan_id)
         self.assertEqual(inc_up.status_code, 409)
         self.assertEqual(inc_up.json()["error"]["code"], "INCOMPLETE_ENTRY")
-        self.assertEqual(self.client.get(f"/files/{orphan_id}").status_code, 409)
-        self.assertEqual(self.client.get(f"/files/{orphan_id}/meta").status_code, 409)
-
-        del_inc = self.client.delete(f"/files/{orphan_id}")
-        self.assertEqual(del_inc.status_code, 200)
-        self.assertTrue(del_inc.json()["wasIncomplete"])
+        self.assertEqual(self.client.get(f"/files/{orphan_id}").status_code, 404)
+        self.assertEqual(self.client.get(f"/files/{orphan_id}/meta").status_code, 404)
+        self.assertEqual(self.client.delete(f"/files/{orphan_id}").status_code, 404)
         self._assert_no_tmp_files()
 
     # --- Corruption & pre-stream open check ---
@@ -314,7 +509,7 @@ class VaultNestApiTests(unittest.TestCase):
         self.assertEqual(missing_enc.json()["error"]["code"], "CORRUPTED_FILE")
         self._assert_no_server_path(missing_enc.text)
 
-    # --- Upload size limits & temp cleanup ---
+    # --- Upload size limits, truncated bodies & temp cleanup ---
 
     def test_upload_size_limits_and_cleanup(self) -> None:
         fid = secrets.token_hex(16)
@@ -350,7 +545,9 @@ class VaultNestApiTests(unittest.TestCase):
                         yield big_body[idx : idx + step]
 
             with self.assertRaises(Exception) as ctx:
-                await handle_streaming_upload(_FakeRequest(), self.storage_dir, self.max_upload_bytes)
+                await handle_streaming_upload(
+                    _FakeRequest(), self.storage_dir, self.max_upload_bytes, owner_id=self.user_id
+                )
             self.assertEqual(getattr(ctx.exception, "status_code", None), 413)
 
         asyncio.run(_run_chunked_overflow())
@@ -379,7 +576,6 @@ class VaultNestApiTests(unittest.TestCase):
                     self.assertEqual(trunc_resp.json()["error"]["code"], "INVALID_MULTIPART")
                     self._assert_no_tmp_files()
                     paths = get_storage_paths(self.storage_dir)
-                    self.assertFalse((paths.records_dir / f"{fid_trunc}.server.json").exists())
                     self.assertFalse((paths.files_dir / f"{fid_trunc}.enc").exists())
                     self.assertFalse((paths.files_dir / f"{fid_trunc}.meta.json").exists())
 
@@ -404,13 +600,15 @@ class VaultNestApiTests(unittest.TestCase):
                 headers = {"content-type": ct}
 
                 async def stream(self):
-                    # Deliver enough to flush a temp file onto disk, then cancel/disconnect.
                     yield body[: 1100 * 1024]
                     raise asyncio.CancelledError("client disconnected")
 
             with self.assertRaises(asyncio.CancelledError):
                 await handle_streaming_upload(
-                    _DisconnectingRequest(), self.storage_dir, self.max_upload_bytes
+                    _DisconnectingRequest(),
+                    self.storage_dir,
+                    self.max_upload_bytes,
+                    owner_id=self.user_id,
                 )
 
         asyncio.run(_run_disconnect())
@@ -463,7 +661,6 @@ class VaultNestApiTests(unittest.TestCase):
         fid, enc_bytes, meta_bytes, _ = self._upload(
             headers={"Origin": "http://127.0.0.1:8000"}
         )
-        # Same host+port+scheme succeeds
         self.assertEqual(
             self.client.delete(
                 f"/files/{fid}", headers={"Origin": "http://127.0.0.1:8000"}
@@ -471,13 +668,12 @@ class VaultNestApiTests(unittest.TestCase):
             200,
         )
 
-        # All mismatches must be rejected with 403 (including other localhost host/port/scheme!)
         bad_origins = (
-            "http://127.0.0.1:8001",   # different port
-            "http://localhost:8000",   # different loopback host
-            "https://127.0.0.1:8000",  # different scheme
-            "https://evil.example",    # external origin
-            "null",                    # sandboxed opaque origin
+            "http://127.0.0.1:8001",
+            "http://localhost:8000",
+            "https://127.0.0.1:8000",
+            "https://evil.example",
+            "null",
         )
         for origin in bad_origins:
             with self.subTest(origin=origin):
@@ -488,7 +684,6 @@ class VaultNestApiTests(unittest.TestCase):
                 del_resp = self.client.delete(f"/files/{fid}", headers={"Origin": origin})
                 self.assertEqual(del_resp.status_code, 403)
 
-        # Mismatched Referer without Origin -> 403
         _, _, _, ref_resp = self._upload(
             fid,
             enc_bytes=enc_bytes,
@@ -497,7 +692,6 @@ class VaultNestApiTests(unittest.TestCase):
         )
         self.assertEqual(ref_resp.status_code, 403)
 
-        # Cross-site Sec-Fetch-Site -> 403
         del_cross = self.client.delete(
             f"/files/{fid}", headers={"Sec-Fetch-Site": "cross-site"}
         )

@@ -1,14 +1,18 @@
-"""FastAPI application factory for the local-only VaultNest opaque storage API.
+"""FastAPI application factory for the VaultNest opaque storage & auth API.
 
 - No CORS middleware is enabled.
 - No signal handlers are installed (Uvicorn manages process signals).
-- Blocking file endpoints use normal `def` handlers so FastAPI runs them in
-  the worker threadpool without blocking the event loop.
+- Blocking file and Argon2id work runs in normal `def` handlers (threadpool)
+  so the event loop never blocks.
+- Every /files route requires a valid session cookie and scopes queries by owner_id.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+from contextlib import closing
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -16,6 +20,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from vaultnest_storage import (
     StorageError,
+    db,
     delete_file,
     iter_verified_enc_chunks,
     load_record_and_paths,
@@ -24,12 +29,77 @@ from vaultnest_storage import (
     scan_files,
 )
 
+from .auth import (
+    SESSION_COOKIE_NAME,
+    RateLimiter,
+    authenticate_request,
+    get_login_params,
+    login_user,
+    logout_session,
+    register_user,
+)
 from .config import ApiSettings
 from .errors import ApiError, error_response, storage_error_to_api_error
 from .security import LocalSecurityMiddleware
 from .upload import handle_streaming_upload
 
 logger = logging.getLogger("vaultnest_api")
+MAX_AUTH_JSON_BYTES = 16 * 1024  # 16 KiB cap on auth JSON request bodies
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client is not None else "unknown"
+
+
+def _check_rate_limit(limiter: RateLimiter, key: str) -> None:
+    retry_after = limiter.hit(key)
+    if retry_after > 0:
+        raise ApiError(
+            429,
+            "RATE_LIMITED",
+            f"Too many requests. Try again in {retry_after} second(s).",
+        )
+
+
+async def _read_auth_json(request: Request) -> dict[str, Any]:
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None and raw_len.isascii() and raw_len.isdigit():
+        if int(raw_len) > MAX_AUTH_JSON_BYTES:
+            raise ApiError(413, "PAYLOAD_TOO_LARGE", "Auth request body is too large.")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > MAX_AUTH_JSON_BYTES:
+            raise ApiError(413, "PAYLOAD_TOO_LARGE", "Auth request body is too large.")
+        buf.extend(chunk)
+    try:
+        parsed = json.loads(buf.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ApiError(400, "INVALID_JSON", "Request body must be valid UTF-8 JSON.") from None
+    if not isinstance(parsed, dict):
+        raise ApiError(400, "INVALID_JSON", "Request body must be a JSON object.")
+    return parsed
+
+
+def _set_session_cookie(response: JSONResponse, token: str, cfg: ApiSettings) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=cfg.session_ttl_seconds,
+        httponly=True,
+        samesite="strict",
+        secure=cfg.secure_cookie,
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: JSONResponse, cfg: ApiSettings) -> None:
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        samesite="strict",
+        secure=cfg.secure_cookie,
+        path="/",
+    )
 
 
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
@@ -37,12 +107,15 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     cfg = settings if settings is not None else ApiSettings.from_env()
     app = FastAPI(
         title="VaultNest Storage API",
-        version="0.1.0",
+        version="0.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
     app.state.settings = cfg
+
+    ip_limiter = RateLimiter(max_events=cfg.ip_rate_limit, window_seconds=60.0)
+    login_limiter = RateLimiter(max_events=cfg.login_rate_limit, window_seconds=60.0)
 
     # Pure ASGI middleware enforcing loopback Host headers and exact-origin POST/DELETE.
     app.add_middleware(LocalSecurityMiddleware)
@@ -63,14 +136,105 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         logger.exception("Unhandled error in storage API")
         return error_response(500, "INTERNAL_ERROR", "Internal server error.")
 
+    # --- Authentication endpoints ---
+
+    @app.post("/auth/register", status_code=201)
+    async def auth_register(request: Request) -> JSONResponse:
+        if not cfg.allow_signup:
+            raise ApiError(403, "SIGNUP_DISABLED", "Account registration is disabled.")
+        ip = _client_ip(request)
+        _check_rate_limit(ip_limiter, f"reg:{ip}")
+        payload = await _read_auth_json(request)
+        raw_token, body = await asyncio.to_thread(
+            register_user,
+            cfg.storage_dir,
+            payload,
+            default_quota_bytes=cfg.default_quota_bytes,
+            session_ttl_seconds=cfg.session_ttl_seconds,
+        )
+        response = JSONResponse(
+            status_code=201,
+            content=body,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+        _set_session_cookie(response, raw_token, cfg)
+        return response
+
+    @app.post("/auth/login/params")
+    async def auth_login_params(request: Request) -> JSONResponse:
+        ip = _client_ip(request)
+        _check_rate_limit(ip_limiter, f"params:{ip}")
+        payload = await _read_auth_json(request)
+        body = await asyncio.to_thread(get_login_params, cfg.storage_dir, payload)
+        return JSONResponse(
+            status_code=200,
+            content=body,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.post("/auth/login")
+    async def auth_login(request: Request) -> JSONResponse:
+        ip = _client_ip(request)
+        _check_rate_limit(ip_limiter, f"login:{ip}")
+        payload = await _read_auth_json(request)
+        raw_user = payload.get("username")
+        user_key = raw_user.strip().lower() if isinstance(raw_user, str) else ""
+        _check_rate_limit(login_limiter, f"{ip}:{user_key}")
+
+        raw_token, body = await asyncio.to_thread(
+            login_user,
+            cfg.storage_dir,
+            payload,
+            session_ttl_seconds=cfg.session_ttl_seconds,
+        )
+        response = JSONResponse(
+            status_code=200,
+            content=body,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+        _set_session_cookie(response, raw_token, cfg)
+        return response
+
+    @app.post("/auth/logout")
+    def auth_logout(request: Request) -> JSONResponse:
+        logout_session(cfg.storage_dir, request.cookies.get(SESSION_COOKIE_NAME))
+        response = JSONResponse(
+            status_code=200,
+            content={"ok": True},
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+        _clear_session_cookie(response, cfg)
+        return response
+
+    @app.get("/auth/me")
+    def auth_me(request: Request) -> JSONResponse:
+        user = authenticate_request(request, cfg.storage_dir)
+        with closing(db.connect(cfg.storage_dir)) as conn:
+            used_bytes = db.get_user_used_bytes(conn, user.user_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "accountId": user.user_id,
+                "username": user.username,
+                "quotaBytes": user.quota_bytes,
+                "usedBytes": used_bytes,
+                "indexVersion": user.index_version,
+            },
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    # --- Authenticated, owner-scoped file endpoints ---
+
     @app.post("/files", status_code=201)
     async def upload_file(request: Request) -> JSONResponse:
-        # async def only to stream request.stream() directly to disk on the storage
-        # drive without /tmp spooling; every blocking disk call runs in asyncio.to_thread.
+        # Authenticate BEFORE streaming the upload body so unauthenticated
+        # callers cannot consume disk or bandwidth.
+        user = await asyncio.to_thread(authenticate_request, request, cfg.storage_dir)
         record = await handle_streaming_upload(
             request=request,
             storage_dir=cfg.storage_dir,
             max_upload_bytes=cfg.max_upload_bytes,
+            owner_id=user.user_id,
         )
         return JSONResponse(
             status_code=201,
@@ -79,8 +243,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         )
 
     @app.get("/files")
-    def list_stored_files() -> dict[str, list[dict[str, Any]]]:
-        records, errors = scan_files(storage_dir=cfg.storage_dir)
+    def list_stored_files(request: Request) -> dict[str, list[dict[str, Any]]]:
+        user = authenticate_request(request, cfg.storage_dir)
+        records, errors = scan_files(storage_dir=cfg.storage_dir, owner_id=user.user_id)
         for err in errors:
             logger.warning(
                 "Skipped invalid server record %s [%s]: %s",
@@ -91,10 +256,13 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         return {"files": [rec.to_dict() for rec in records]}
 
     @app.get("/files/{file_id}")
-    def download_enc_file(file_id: str) -> StreamingResponse:
+    def download_enc_file(file_id: str, request: Request) -> StreamingResponse:
+        user = authenticate_request(request, cfg.storage_dir)
         # Validate the record and open the file BEFORE returning StreamingResponse
         # so missing or invalid files return a proper HTTP error status.
-        record, enc_path, _ = load_record_and_paths(file_id, storage_dir=cfg.storage_dir)
+        record, enc_path, _ = load_record_and_paths(
+            file_id, storage_dir=cfg.storage_dir, owner_id=user.user_id
+        )
         handle = open_verified_enc_file(record, enc_path)
         return StreamingResponse(
             iter_verified_enc_chunks(record, handle, close_handle=True),
@@ -107,8 +275,11 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         )
 
     @app.get("/files/{file_id}/meta")
-    def download_meta_file(file_id: str) -> Response:
-        record, meta_bytes = read_verified_metadata(file_id, storage_dir=cfg.storage_dir)
+    def download_meta_file(file_id: str, request: Request) -> Response:
+        user = authenticate_request(request, cfg.storage_dir)
+        record, meta_bytes = read_verified_metadata(
+            file_id, storage_dir=cfg.storage_dir, owner_id=user.user_id
+        )
         return Response(
             content=meta_bytes,
             media_type="application/json",
@@ -120,8 +291,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         )
 
     @app.delete("/files/{file_id}")
-    def remove_file(file_id: str) -> dict[str, Any]:
-        result = delete_file(file_id, storage_dir=cfg.storage_dir)
+    def remove_file(file_id: str, request: Request) -> dict[str, Any]:
+        user = authenticate_request(request, cfg.storage_dir)
+        result = delete_file(file_id, storage_dir=cfg.storage_dir, owner_id=user.user_id)
         return {
             "fileId": result.file_id,
             "removedRecord": result.removed_record,

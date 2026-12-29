@@ -87,6 +87,8 @@ async def handle_streaming_upload(
     request: Request,
     storage_dir: Path,
     max_upload_bytes: int,
+    *,
+    owner_id: str,
 ) -> ServerRecord:
     """Parse multipart 'enc' and 'meta' fields in one streaming pass and commit."""
     boundary = _parse_multipart_boundary(request.headers.get("content-type"))
@@ -321,6 +323,7 @@ async def handle_streaming_upload(
             enc_hasher.hexdigest(),
             meta_bytes,
             storage_dir,
+            owner_id=owner_id,
         )
     except MultipartParseError:
         raise ApiError(
